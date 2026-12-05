@@ -73,6 +73,8 @@ SSH 端口 → 22
 
 页面列出完整可编辑字段：管理/RDMA 策略、MTU、bond 参数、route priority、网络备份与软件源策略、check auto 参数、SSH 和 XCCL 开关、电源动作。`reset` 恢复初始来源策略，`back` 从 review 返回编辑。
 
+`downloader config` 与 `env_init config` 的交互界面相同。在「物料」中对 XRE、XDR、OFED 或固件按 Enter，可从当前项目 `data/` 中用 ↑↓ 选包。固件按 bundle 的 P800/P900 卡型过滤，yum 项目也可选择 DOCA host RPM。默认定位到已配置的包；没有候选或使用自定义路径时仍可手工编辑。进入列表不会更换版本，最终保存规划后才写入 bundle。
+
 平台/profile 只读。复杂材料结构、`post_tasks`、`mlxconfig` 和完整 XCCL 配置保留，通过外部文件编辑。Inventory 修改逐项复用模板校验：格式错误或明确冲突不应用，输入框保留供修正；正常空值允许应用，并显示待填项数量。额外列和值继续保留。
 
 预览展示来源、待填项、派生 name/table/route CIDR、提示、需 review 项以及原内容/拟保存内容差异；table/route CIDR 仅作为运行时派生结果展示，不回写普通 inventory。JSON 中敏感配置组在预览中脱敏。按 Enter 进入保存对象选择（`both`、`bundle`、`inventory`），最终 review 后再按 Enter 保存。

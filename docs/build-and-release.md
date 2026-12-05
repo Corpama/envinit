@@ -156,14 +156,14 @@ unset DOWNLOADER_LDFLAGS
 | `COS_RELEASE_PREFIX` | `env_init/releases` |
 | `COS_RELEASE_KEEP` | `2`，按 `sort -V` 排序，只保留最新两个可识别版本目录，不按发布时间 |
 | `COS_PROFILE_PREFIX` | `env_init/data/profiles` |
-| `RELEASE_PROFILES` | `ubuntu22.04-x86_64:kylin10sp3-x86_64`，冒号分隔；当前模板映射仅实现这两种 |
+| `RELEASE_PROFILES` | 默认包含 Ubuntu、麒麟各自的 P800 和 P900，共四项，以冒号分隔。P800 沿用原 ID，P900 在同系统 ID 后加 `-p900` |
 | `RUNNER_TEMP` | 临时工作目录的父目录；未设置时使用仓库 `.release-work/` |
 
 只在 GitHub Settings 新建同名 Variables **不会自动覆盖**这些默认值；要改变 CI 行为，需在 workflow 的组装步骤 `env` 中显式传值。人工流程则 `export` 对应变量。
 
 **清理风险必须提前确认：** `COS_RELEASE_KEEP=2` 会真实删除旧版本对象，导致对应旧 downloader 无法再取得其 base/模板；不会同步删除 GitHub Release。当前脚本将 `COS_RELEASE_KEEP=0` 解释为跳过清理（会打印 warning），不是删除全部。若需验收前保留历史版本，在发布前将组装步骤的 `COS_RELEASE_KEEP` 明确设为 `'0'`。不应为补构建旧版本贸然执行默认清理。
 
-两个 profile 的长期物料前缀必须非空，并与各自 bundle 中的路径一致。发布端按前缀分页列出对象、生成索引；脚本对上传的轻量文件做匿名 HEAD 检查，不下载所有大文件。下载电脑仅需通过 HTTPS 访问区域桶域名；桶无需允许匿名 List。
+每个 profile 的长期物料前缀必须非空，并与各自 bundle 中的路径一致。P900 在系统模板上合并 `examples/bundle.p900.defaults.json` 以选择默认 XRE、固件及 XCCL；`evaluation_mode=disabled` 表示执行性能测试但不套用 P800 达标线。发布端按前缀分页列出对象、生成索引；脚本对上传的轻量文件做匿名 HEAD 检查，不下载所有大文件。下载电脑仅需通过 HTTPS 访问区域桶域名；桶无需允许匿名 List。
 
 ### 5.2 发布产物分布
 
@@ -179,6 +179,16 @@ unset DOWNLOADER_LDFLAGS
 base 包中的 `run1.sh/run2.sh` 是发布脚本生成的快捷脚本，规划路径硬编码为 `/mnt/usb/env_tool/planning/`，且用相对路径 `./env_init`。现场应在对应交付目录执行；换挂载路径或使用 ARM64 时必须调整调用。`run1.sh` 执行 software/ofed，`run2.sh` 执行 network/xre/xdr/firmware/container/mlxconfig/sysctl/kernel/post；它们是会修改目标机的 apply，不是下载验收命令。
 
 base/模板通过 tag 和摘要绑定；`material_root` 则是可变的长期目录。**只保存 GitHub tag/downloader 不能完整重现历史交付**，应另行归档验收通过的整个交付目录及材料记录。
+
+### 5.3 麒麟 V11 P900 物料准备（尚未纳入默认发布）
+
+`kylin11-x86_64-p900/rpm-repo/` 使用 Kylin Server V11 2503 x86_64 镜像根目录的 `Packages/` 和 `repodata/`，保留原始 `.zst` 索引，不与 V10 的仓库合并。该镜像配套内核和 `kernel-devel` 均为 `6.6.0-32.7.v2505.ky11.x86_64`；现场若升级内核，需另外准备匹配的开发包。
+
+V11 的 NetworkManager 提供 `ifcfg-rh` 插件；系统 RDMA 栈包含 `mlx5_core`、`mlx5_ib`、`rdma-core` 和 `perftest`。但该内核的 `Module.symvers` 不含 `ib_register_peer_memory_client`，不能靠原厂内核启用 XRE 5.50 的 `kunlun-peermem` 注册路径。保持现有 PeerDirect 方案时，需要适用于 V11 和运行内核的厂商 RDMA 驱动；不要直接使用 V10 SP3 的 MLNX_OFED 包。另外核实 `discover` 使用的 `show_gids`，以及启用网卡固件配置时使用的 `mst`、`mlxconfig`（镜像内的 `mstconfig` 不是同一命令）。
+
+XRE、XCCL、固件沿用 P900 版本。已有 MPICH 5.0.1 是 V10 用户态构建，保留原文件名；V11 发布前在目标系统验证双 rank 启动及 XCCL 动态依赖，再验证 XDR、PeerDirect 和双机通信。容器 RPM 及 `single_rpm/` 下的 RDMA 配置包也需要分别验证容器识卡与启动脚本行为。
+
+V11 专用物料 `hca/mellanox/doca-host-3.6.0-070000_26.10_kylin11.x86_64.rpm` 是离线仓库。其 `doca-ofed` profile 在 [NVIDIA DOCA 3.6.0 支持矩阵](https://networking-docs.nvidia.com/doca/archive/3-6-0/general-support) 中覆盖上述内核。显式将 `kylin11-x86_64-p900` 加入 `RELEASE_PROFILES` 时，发布脚本在麒麟模板和 P900 默认值之上合并 `examples/bundle.kylin11.p900.overrides.json`，只替换 `artifacts.ofed_archive`。目标机先运行 `software` 准备系统仓库，再运行 `ofed` 安装仓库包和 `doca-ofed`；切换驱动后的实机验收仍需单独进行。
 
 ## 6. 推荐流程：tag 触发 GitHub Actions
 
@@ -337,9 +347,9 @@ chmod +x "$VERIFY_DIR/env_tool_downloader-linux-amd64"
 "$VERIFY_DIR/env_tool_downloader-linux-amd64" --list-profiles
 ```
 
-确认计算结果与清单中两项一致、版本和两个 profile 正确。macOS 用 `shasum -a 256`，Windows PowerShell 用 `Get-FileHash -Algorithm SHA256`。`SHA256SUMS` 同时记录 COS base/模板和 GitHub 资产，下载部分资产后直接 `sha256sum -c SHA256SUMS` 会因缺文件报错，应仅核对实际下载项。
+确认计算结果与清单中两项一致、版本和已发布的 profile 列表正确。macOS 用 `shasum -a 256`，Windows PowerShell 用 `Get-FileHash -Algorithm SHA256`。`SHA256SUMS` 同时记录 COS base/模板和 GitHub 资产，下载部分资产后直接 `sha256sum -c SHA256SUMS` 会因缺文件报错，应仅核对实际下载项。
 
-### 8.2 两个 profile 分别组装
+### 8.2 按 profile 分别组装
 
 此步骤会下载真实大材料，预留网络与磁盘空间：
 
@@ -348,6 +358,10 @@ chmod +x "$VERIFY_DIR/env_tool_downloader-linux-amd64"
   --profile ubuntu22.04-x86_64 --output-dir "$VERIFY_DIR/ubuntu"
 "$VERIFY_DIR/env_tool_downloader-linux-amd64" \
   --profile kylin10sp3-x86_64 --output-dir "$VERIFY_DIR/kylin"
+"$VERIFY_DIR/env_tool_downloader-linux-amd64" \
+  --profile ubuntu22.04-x86_64-p900 --output-dir "$VERIFY_DIR/ubuntu-p900"
+"$VERIFY_DIR/env_tool_downloader-linux-amd64" \
+  --profile kylin10sp3-x86_64-p900 --output-dir "$VERIFY_DIR/kylin-p900"
 ```
 
 每个目录应包含 `env_init`、`env_init_arch`、README、run 脚本、`planning/bundle.json`、`planning/inventory.csv`、对应 `data/` 及 `.envinit-downloads/` 元数据。检查 bundle 目标平台与材料路径，不能混入另一个系统的物料。规划模板不是现场最终规划。
@@ -393,6 +407,6 @@ chmod +x "$VERIFY_DIR/env_tool_downloader-linux-amd64"
 - [ ] 测试、静态检查、所需架构构建通过；profile 材料与模板匹配。
 - [ ] COS 发布权限和清理策略明确，历史回退材料已保留。
 - [ ] Actions 或人工发布完成，GitHub 8 项资产齐全、版本/manifest/摘要一致。
-- [ ] 从 GitHub 新下载的 downloader 完成两个 profile 组装与重跑保护检查。
+- [ ] 从 GitHub 新下载的 downloader 完成所发布 profile 的组装与重跑保护检查。
 - [ ] 已记录实机验收结果及未覆盖项，并归档可复现的完整交付目录。
 - [ ] 已核对 latest/prerelease 状态和对外交付说明；没有把历史残留版本误报为最新版本。

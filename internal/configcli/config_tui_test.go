@@ -1,6 +1,9 @@
 package configcli
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,6 +77,67 @@ func TestPolicyTableNavigationAndCollapse(t *testing.T) {
 func updatePolicyModel(model policyTableModel, msg tea.KeyMsg) policyTableModel {
 	updated, _ := model.Update(msg)
 	return updated.(policyTableModel)
+}
+
+func TestConfigMaterialSelection(t *testing.T) {
+	project := t.TempDir()
+	const old = "data/xpu_driver/xre-old.run"
+	const current = "data/xpu_driver/xre-new.run"
+	const firmware = "data/xpu_firmware/p900/update_fw_p900_2.45.tar.gz"
+	const doca = "data/hca/mellanox/doca-host-3.6.rpm"
+	for _, name := range []string{old, current, firmware, doca, "data/xpu_driver/other.run", "data/xpu_firmware/p800/update_fw_p800_2.tar.gz"} {
+		local := filepath.Join(project, name)
+		if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(local, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundle := []byte(`{"platform":{"os_family":"kylin","package_manager":"yum"},"xre":{"card_model":"P900"},"artifacts":{"xre_installer":"` + current + `"}}`)
+	b, err := configure.DecodeBundle(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := newPolicyTableModel(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.materials, err = configure.MaterialOptions(project, b)
+	if err != nil || !slices.Equal(m.materials["artifacts.firmware_archive"], []string{firmware}) || !slices.Equal(m.materials["artifacts.ofed_archive"], []string{doca}) {
+		t.Fatalf("unexpected package choices: %v (%v)", m.materials, err)
+	}
+	m.data.Expanded["物料"] = true
+	m.rebuildItems()
+	for i, item := range m.items {
+		if item.row != nil && item.row.Path == "artifacts.xre_installer" {
+			m.selected = i
+			break
+		}
+	}
+	key := func(k tea.KeyType) { m = updatePolicyModel(m, tea.KeyMsg{Type: k}) }
+	key(tea.KeyEnter)
+	if !slices.Equal(m.choices, []string{current, old}) || !strings.Contains(m.View(), "▸ xre-new.run") {
+		t.Fatalf("expected current XRE to be selected: %s", m.View())
+	}
+	key(tea.KeyDown)
+	key(tea.KeyEsc)
+	if string(m.bundle) != string(bundle) {
+		t.Fatal("cancel changed bundle")
+	}
+	key(tea.KeyEnter)
+	key(tea.KeyDown)
+	key(tea.KeyEnter)
+	b, err = configure.DecodeBundle(m.bundle)
+	if err != nil || b.Artifacts.XREInstaller != old {
+		t.Fatalf("selected path = %q: %v", b.Artifacts.XREInstaller, err)
+	}
+	key(tea.KeyEnter)
+	key(tea.KeyDown)
+	key(tea.KeyEnter)
+	if !m.input || len(m.choices) != 0 || string(m.draft) != old {
+		t.Fatal("manual editor did not retain selected material path")
+	}
 }
 
 func TestInventoryTableEditsOneValueAndKeepsBlankValues(t *testing.T) {

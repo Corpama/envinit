@@ -1,0 +1,15 @@
+{
+  "xre": {
+    "card_model": "P900"
+  },
+  "artifacts": {
+    "xre_installer": "data/xpu_driver/xre-Linux-x86_64-5.50.0.0.run",
+    "firmware_archive": "data/xpu_firmware/p900/update_fw_p900_2.45_1.97.tar.gz"
+  },
+  "check": {
+    "xccl": {
+      "xccl_archive": "data/misc/xccl_Linux_x86_64_3.2.11.1.tar.gz",
+      "evaluation_mode": "disabled"
+    }
+  }
+}

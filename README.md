@@ -414,7 +414,7 @@ sudo ./env_init apply \
 | Stage | 主要操作 | 作用 | 典型写入位置或命令 |
 | --- | --- | --- | --- |
 | `software` | 复制离线软件源、配置 apt/yum 源、安装依赖包 | 在无外网环境中准备后续编译和安装需要的软件 | `/opt/kunlun-apt-repo`、`/opt/kunlun-rpm-repo`、`apt-get install`、`yum install` |
-| `ofed` | 解压并安装 Mellanox OFED | 安装 RDMA 网卡驱动和用户态工具，使 400G 网卡可用于 RoCE/RDMA | `mlnxofedinstall --add-kernel-support` |
+| `ofed` | 安装 MLNX_OFED 或 DOCA OFED | 安装 RDMA 网卡驱动和用户态工具，使 400G 网卡可用于 RoCE/RDMA | `mlnxofedinstall` 或从 DOCA 本地仓库安装 `doca-ofed` |
 | `network` | 确认网卡绑定、临时重命名、写入并应用管理网/RDMA 网络配置、写入持久化命名规则 | 配置管理面连通性，让每张 RDMA 网卡使用独立地址和路由表，并固化规划网卡名 | `/etc/netplan/`、`/etc/sysconfig/network-scripts/`、`/etc/udev/rules.d/70-kunlun-management-net.rules`、`/etc/udev/rules.d/71-kunlun-rdma-net.rules`、`netplan apply`、`nmcli`、`ifup` |
 | `udev` | 兼容/修复 stage，单独重新生成持久化命名规则 | 在需要修复规则文件时复用 NIC Binding Review TUI，不负责临时重命名和网络配置；管理网和 RDMA 规则使用独立文件 | `/etc/udev/rules.d/70-kunlun-management-net.rules`、`/etc/udev/rules.d/71-kunlun-rdma-net.rules`、`udevadm control --reload-rules` |
 | `xre` | 安装 XRE 驱动，并按卡型执行必要调优 | 让操作系统识别和管理昆仑芯 XPU | `bash <xre_installer>` |
@@ -470,7 +470,7 @@ Kylin 路径下，工具会使用 `offline_repo` 生成 yum repo 文件，执行
 
 ### 5.4 ofed 和 network：安装驱动并固定网卡名
 
-`ofed` 会解压 `artifacts.ofed_archive`，然后执行类似命令：
+`ofed` 按 `artifacts.ofed_archive` 的文件后缀选择安装流程，无需配置安装模式。对于 `.tar`、`.tar.gz`、`.tgz` 等归档，先解压，再执行：
 
 ```bash
 ./mlnxofedinstall \
@@ -485,6 +485,8 @@ Kylin 路径下，工具会使用 `offline_repo` 生成 yum repo 文件，执行
 
 - Ubuntu/apt 路径：检查 `linux-headers-$(uname -r)`、`build-essential`、`debhelper`、`fakeroot`；缺失时先执行 `apt-get update`，再 `apt-get install -y <缺失包>`。
 - Kylin/yum 路径：检查 `elfutils-devel`；缺失时执行 `yum install -y elfutils-devel`。
+
+对于 `.rpm`，只接受 yum 平台上的 NVIDIA `doca-host` 仓库包。工具还会检查当前内核对应的 `kernel-devel`，安装本地仓库 RPM，再从 `doca` 仓库安装 `doca-ofed`（包含 DKMS 驱动及用户态工具）。外层 RPM 本身不安装驱动；系统依赖仍需由 `software` 阶段准备的麒麟离线源提供。
 
 `network` 阶段会先根据规划表和本机 `/sys/class/net` 自动发现物理网卡，再打开 NIC Binding Review TUI 让用户确认管理网和 RDMA 网卡绑定。确认后，工具按是否立即应用网络配置决定本轮需要临时重命名的接口，再写入管理网/RDMA 网络配置，最后根据同一份确认结果写入持久化 udev 命名规则。
 

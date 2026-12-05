@@ -198,7 +198,11 @@ func Run(command string, args []string) error {
 			return nil
 		}
 		if interactive && !ui.plain {
-			editedBundle, action, err := runPolicyTable(bData)
+			options, err := configure.MaterialOptions(p.Project, t.Bundle)
+			if err != nil {
+				return err
+			}
+			editedBundle, action, err := runPolicyTable(bData, options)
 			if err != nil {
 				return err
 			}

@@ -20,6 +20,8 @@ import (
 	"envinit/internal/startup"
 )
 
+var releaseVersion = "development"
+
 func main() {
 	if len(os.Args) < 2 {
 		if err := startup.Run("env_init", nil); err != nil {
@@ -30,6 +32,8 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "--version", "-version":
+		fmt.Println("env_init", releaseVersion)
 	case "config":
 		if err := configcli.Run("env_init", os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
@@ -838,6 +842,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `envinit
 
 Usage:
+	  env_init --version
 	  env_init config [--project DIR] [--plain] [--check-only] [--yes]
   envinit plan  --inventory ./machines.xlsx --bundle ./bundle.json [--host xpu11] [--plain]
   envinit apply --inventory ./machines.xlsx --bundle ./bundle.json [--host xpu11] [--restart]

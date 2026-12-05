@@ -147,6 +147,9 @@ func (a *App) runOFEDStage() error {
 		a.logf("skip ofed: ofed_archive not configured")
 		return nil
 	}
+	if isOFEDRPM(archive) {
+		return a.installDOCAHostRPM(archive)
+	}
 	if err := a.ensureOFEDPrerequisites(); err != nil {
 		return err
 	}
@@ -183,6 +186,36 @@ func (a *App) runOFEDStage() error {
 	)
 }
 
+func isOFEDRPM(path string) bool {
+	return strings.EqualFold(filepath.Ext(strings.TrimSpace(path)), ".rpm")
+}
+
+func (a *App) installDOCAHostRPM(path string) error {
+	if !a.usesYum() {
+		return errors.New("DOCA host RPM requires a yum/dnf platform")
+	}
+	// Query the package name, not its filename: installing another RPM would
+	// leave yum free to pick doca-ofed from an unrelated repository.
+	name, err := a.captureCmd("", nil, "rpm", "-qp", "--qf", "%{NAME}\\n", "--", path)
+	if err != nil {
+		return err
+	}
+	// rpm may print a signature warning before the query result on stderr.
+	lines := strings.Split(strings.TrimSpace(name), "\n")
+	if !a.DryRun && lines[len(lines)-1] != "doca-host" {
+		return fmt.Errorf("expected a doca-host repository RPM, got %q", name)
+	}
+	if err := a.ensureOFEDPrerequisites(); err != nil {
+		return err
+	}
+	// Reinstalling the repository payload also restores doca.repo if the
+	// software stage backed it up while disabling existing repositories.
+	if err := a.runCmd("", nil, "rpm", "-Uvh", "--replacepkgs", "--", path); err != nil {
+		return err
+	}
+	return a.runCmd("", nil, "yum", "-y", "--enablerepo=doca", "repository-packages", "doca", "install", "doca-ofed")
+}
+
 func (a *App) ensureOFEDPrerequisites() error {
 	packages, err := a.ofedPrerequisitePackages()
 	if err != nil {
@@ -216,6 +249,13 @@ func (a *App) ensureOFEDPrerequisites() error {
 }
 
 func (a *App) ofedPrerequisitePackages() ([]string, error) {
+	if isOFEDRPM(a.Bundle.Artifacts.OFEDArchive) {
+		kernel, err := a.unameR()
+		if err != nil {
+			return nil, err
+		}
+		return []string{"elfutils-devel", "kernel-devel-" + kernel}, nil
+	}
 	if a.usesYum() {
 		return []string{"elfutils-devel"}, nil
 	}

@@ -169,6 +169,10 @@ func (a *App) describeStage(stage string) ([]string, error) {
 		if strings.TrimSpace(a.Bundle.Artifacts.OFEDArchive) == "" {
 			return []string{"skip: ofed_archive not configured"}, nil
 		}
+		rpm := isOFEDRPM(a.Bundle.Artifacts.OFEDArchive)
+		if rpm && !a.usesYum() {
+			return nil, fmt.Errorf("DOCA host RPM requires a yum/dnf platform")
+		}
 		kernel := "<uname -r>"
 		if value, err := a.unameR(); err == nil && strings.TrimSpace(value) != "" {
 			kernel = value
@@ -180,6 +184,13 @@ func (a *App) describeStage(stage string) ([]string, error) {
 			} else {
 				lines = append(lines, fmt.Sprintf("ensure OFED prerequisite packages are installed: dpkg -s <pkg> or apt-get install -y %s", strings.Join(packages, " ")))
 			}
+		}
+		if rpm {
+			return append(lines,
+				"verify the OFED RPM package name is doca-host",
+				"run rpm -Uvh --replacepkgs -- "+a.Bundle.Artifacts.OFEDArchive,
+				"run yum -y --enablerepo=doca repository-packages doca install doca-ofed",
+			), nil
 		}
 		lines = append(lines,
 			fmt.Sprintf("extract %s into %s", a.Bundle.Artifacts.OFEDArchive, filepath.Join(a.Bundle.Artifacts.WorkDir, "ofed-<timestamp>")),

@@ -124,11 +124,17 @@ func main() {
 	outputDir := flag.String("output-dir", defaultOutputDir, "Delivery directory for all profile files (created if missing)")
 	profile := flag.String("profile", "", "Delivery profile ID to download, for example kylin10sp3-x86_64")
 	listProfiles := flag.Bool("list-profiles", false, "List delivery profiles in the embedded manifest")
+	version := flag.Bool("version", false, "Print downloader release version and exit")
 	jobs := flag.Int("jobs", 6, "Concurrent material file downloads")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)
+	}
+
+	if *version {
+		fmt.Println("downloader", releaseVersion)
+		return
 	}
 
 	opts := runOptions{

@@ -1,0 +1,5 @@
+{
+  "artifacts": {
+    "ofed_archive": "data/hca/mellanox/doca-host-3.6.0-070000_26.10_kylin11.x86_64.rpm"
+  }
+}

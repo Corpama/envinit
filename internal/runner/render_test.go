@@ -388,6 +388,61 @@ func TestDescribeYumOFEDEnsuresElfutilsDevel(t *testing.T) {
 	}
 }
 
+func TestOFEDRepositoryRPM(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	log := filepath.Join(bin, "transactions")
+	t.Setenv("TRANSACTIONS", log)
+	commands := map[string]string{
+		"uname": "echo 6.6-test",
+		"rpm": `case "$1" in
+			-qp) echo 'signature warning' >&2; echo "$RPM_NAME";;
+			-q) exit 1;;
+			-Uvh) echo "rpm $*" >> "$TRANSACTIONS"; exit "${BOOTSTRAP_STATUS:-0}";;
+			*) exit 2;;
+		esac`,
+		"yum": `echo "yum $*" >> "$TRANSACTIONS"`,
+	}
+	for name, script := range commands {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const path = "/mnt/usb/driver package.RPM"
+	app := &App{Bundle: spec.Bundle{Artifacts: spec.Artifacts{OFEDArchive: path}}, Output: ioDiscard{}}
+	app.Bundle.Platform.PackageManager = "apt"
+	if err := app.runOFEDStage(); err == nil || !strings.Contains(err.Error(), "yum") {
+		t.Fatalf("expected platform error, got %v", err)
+	}
+	app.Bundle.Platform.PackageManager = "yum"
+	t.Setenv("RPM_NAME", "other-package")
+	if err := app.runOFEDStage(); err == nil || !strings.Contains(err.Error(), "expected a doca-host") {
+		t.Fatalf("expected package identity error, got %v", err)
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatalf("unexpected transaction before material validation: %v", err)
+	}
+	t.Setenv("RPM_NAME", "doca-host")
+	for _, status := range []string{"1", "0"} {
+		t.Setenv("BOOTSTRAP_STATUS", status)
+		err := app.runOFEDStage()
+		if (err != nil) != (status == "1") {
+			t.Fatalf("bootstrap status %s: %v", status, err)
+		}
+		want := "yum install -y elfutils-devel kernel-devel-6.6-test\nrpm -Uvh --replacepkgs -- " + path + "\n"
+		if err == nil {
+			want += "yum -y --enablerepo=doca repository-packages doca install doca-ofed\n"
+		}
+		got, err := os.ReadFile(log)
+		if err != nil || string(got) != want {
+			t.Fatalf("transactions = %q, want %q (err: %v)", got, want, err)
+		}
+		if err := os.Remove(log); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestDescribeUbuntuOFEDEnsuresBuildPrerequisites(t *testing.T) {
 	binDir := t.TempDir()
 	uname := filepath.Join(binDir, "uname")

@@ -2,11 +2,53 @@ package configure
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"envinit/internal/spec"
 )
+
+// MaterialOptions lists local delivery files, not packages for the machine
+// running config. All returned paths use the target bundle's slash notation.
+func MaterialOptions(project string, b spec.Bundle) (map[string][]string, error) {
+	patterns := map[string][]string{
+		"artifacts.xre_installer": {"data/xpu_driver/xre-*.run"},
+		"artifacts.xdr_archive":   {"data/xpu_driver/xdr*.tar.gz"},
+		"artifacts.ofed_archive":  {"data/hca/mellanox/MLNX_OFED*.tar", "data/hca/mellanox/MLNX_OFED*.tgz", "data/hca/mellanox/MLNX_OFED*.tar.gz"},
+	}
+	if b.Platform.PackageManager == "yum" {
+		patterns["artifacts.ofed_archive"] = append(patterns["artifacts.ofed_archive"], "data/hca/mellanox/doca-host-*.rpm")
+	}
+	model := strings.ToLower(strings.TrimSpace(b.XRE.CardModel))
+	if model == "p800" || model == "p900" {
+		patterns["artifacts.firmware_archive"] = []string{"data/xpu_firmware/" + model + "/update_fw_" + model + "_*.tar.gz"}
+	}
+	root, err := os.OpenRoot(project)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	options := make(map[string][]string)
+	for field, globs := range patterns {
+		for _, pattern := range globs {
+			matches, err := fs.Glob(root.FS(), pattern)
+			if err != nil {
+				return nil, err
+			}
+			for _, match := range matches {
+				info, err := root.Lstat(filepath.FromSlash(match))
+				if err == nil && info.Mode().IsRegular() {
+					options[field] = append(options[field], match)
+				}
+			}
+		}
+		sort.Strings(options[field])
+	}
+	return options, nil
+}
 
 // InspectMaterials checks only names and presence, never hashes large payloads.
 func (t *Template) InspectMaterials(project string) error {

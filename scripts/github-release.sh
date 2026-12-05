@@ -13,7 +13,7 @@ COS_ENDPOINT="${COS_ENDPOINT:-cos.${COS_REGION}.myqcloud.com}"
 COS_RELEASE_UPLOAD_ENDPOINT="${COS_RELEASE_UPLOAD_ENDPOINT:-cos.accelerate.myqcloud.com}"
 COS_RELEASE_PREFIX="${COS_RELEASE_PREFIX:-env_init/releases}"
 COS_RELEASE_KEEP="${COS_RELEASE_KEEP:-2}"
-RELEASE_PROFILES="${RELEASE_PROFILES:-ubuntu22.04-x86_64:kylin10sp3-x86_64}"
+RELEASE_PROFILES="${RELEASE_PROFILES:-ubuntu22.04-x86_64:kylin10sp3-x86_64:ubuntu22.04-x86_64-p900:kylin10sp3-x86_64-p900}"
 COS_PROFILE_PREFIX="${COS_PROFILE_PREFIX:-env_init/data/profiles}"
 
 : "${COS_SECRET_ID:?Please configure COS_SECRET_ID in GitHub Actions repository secrets}"
@@ -72,22 +72,29 @@ fi
 
 profile_name() {
 	case "$1" in
-		ubuntu22.04-x86_64) printf 'Ubuntu 22.04 x86_64' ;;
-		kylin10sp3-x86_64) printf 'Kylin V10 SP3 x86_64' ;;
+		ubuntu22.04-x86_64) printf 'Ubuntu 22.04 x86_64 (P800)' ;;
+		kylin10sp3-x86_64) printf 'Kylin V10 SP3 x86_64 (P800)' ;;
+		ubuntu22.04-x86_64-p900) printf 'Ubuntu 22.04 x86_64 (P900)' ;;
+		kylin10sp3-x86_64-p900) printf 'Kylin V10 SP3 x86_64 (P900)' ;;
+		kylin11-x86_64-p900) printf 'Kylin V11 2503 x86_64 (P900)' ;;
 		*) printf '%s' "$1" ;;
 	esac
 }
 
 profile_description() {
-	case "$1" in
+	case "${1%-p900}" in
 		ubuntu22.04-x86_64) printf 'Ubuntu apt/deb material profile' ;;
-		kylin10sp3-x86_64) printf 'Kylin yum/rpm material profile' ;;
+		kylin10sp3-x86_64|kylin11-x86_64) printf 'Kylin yum/rpm material profile' ;;
 		*) printf 'Custom material profile' ;;
 	esac
 }
 
 profile_bundle_template() {
-	case "$1" in
+	if [[ "$1" == kylin11-x86_64-p900 ]]; then
+		printf 'examples/bundle.kylin10sp3.sample.json'
+		return
+	fi
+	case "${1%-p900}" in
 		ubuntu22.04-x86_64) printf 'examples/bundle.ubuntu22.sample.json' ;;
 		kylin10sp3-x86_64) printf 'examples/bundle.kylin10sp3.sample.json' ;;
 		*) return 1 ;;
@@ -144,10 +151,12 @@ echo "==> Running tests"
 go test ./...
 
 echo "==> Building Linux binaries"
+version_ldflags="-X main.releaseVersion=${RELEASE_TAG}"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -o "${STAGE_DIR}/env_tool/env_init" ./cmd/envinit
+  go build -trimpath -ldflags "$version_ldflags" -o "${STAGE_DIR}/env_tool/env_init" ./cmd/envinit
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-  go build -trimpath -o "${STAGE_DIR}/env_tool/env_init_arch" ./cmd/envinit
+  go build -trimpath -ldflags "$version_ldflags" -o "${STAGE_DIR}/env_tool/env_init_arch" ./cmd/envinit
+test "$("${STAGE_DIR}/env_tool/env_init" --version)" = "env_init ${RELEASE_TAG}"
 
 echo "==> Creating base env_tool package"
 BASE_PACKAGE_NAME="env_tool-base-${RELEASE_TAG}.tar"
@@ -194,7 +203,15 @@ for profile_id in "${PROFILE_IDS[@]}"; do
   fi
 
   BUNDLE_RELEASE_PATH="${WORK_ROOT}/bundle-${profile_id}.json"
-  cp "$bundle_template" "$BUNDLE_RELEASE_PATH"
+  if [[ "$profile_id" == *-p900 ]]; then
+    templates=("$bundle_template" examples/bundle.p900.defaults.json)
+    if [[ "$profile_id" == kylin11-x86_64-p900 ]]; then
+      templates+=(examples/bundle.kylin11.p900.overrides.json)
+    fi
+    jq -s 'reduce .[] as $template ({}; . * $template)' "${templates[@]}" > "$BUNDLE_RELEASE_PATH"
+  else
+    cp "$bundle_template" "$BUNDLE_RELEASE_PATH"
+  fi
   BUNDLE_SHA256="$(sha256sum "$BUNDLE_RELEASE_PATH" | awk '{print $1}')"
   PROFILE_RELEASE="${RELEASE_ROOT}/${RELEASE_TAG}/${profile_id}"
   BUNDLE_KEY="${PROFILE_RELEASE}/bundle.json"
@@ -258,7 +275,7 @@ build_downloader() {
   local output="$3"
   local ldflags
 
-  ldflags="-s -w -X main.releaseVersion=${RELEASE_TAG} -X main.manifestJSONB64=${MANIFEST_JSON_B64}"
+  ldflags="-s -w ${version_ldflags} -X main.manifestJSONB64=${MANIFEST_JSON_B64}"
   CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
     go build \
       -trimpath \
@@ -273,6 +290,7 @@ build_downloader darwin amd64 env_tool_downloader-darwin-amd64
 build_downloader darwin arm64 env_tool_downloader-darwin-arm64
 build_downloader windows amd64 env_tool_downloader-windows-amd64.exe
 build_downloader windows arm64 env_tool_downloader-windows-arm64.exe
+test "$("${RELEASE_DIR}/env_tool_downloader-linux-amd64" --version)" = "downloader ${RELEASE_TAG}"
 
 (
   cd "$RELEASE_DIR"

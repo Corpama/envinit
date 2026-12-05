@@ -18,6 +18,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Identify test release
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.0$ ]]; then
+            echo 'TEST_RELEASE=true' >> "$GITHUB_ENV"
+          fi
+
       - name: Assemble lightweight release metadata and tools
         env:
           COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
@@ -25,7 +31,14 @@ jobs:
           COS_SESSION_TOKEN: ${{ secrets.COS_SESSION_TOKEN }}
           # Keep existing COS releases while replacing the v0.4.3 GitHub Release.
           COS_RELEASE_KEEP: ${{ github.ref_name == 'v0.4.3' && '0' || '2' }}
-        run: bash scripts/github-release.sh
+        run: |
+          if [[ "${TEST_RELEASE:-}" == true ]]; then
+            export COS_RELEASE_KEEP=0
+          fi
+          if [[ "$GITHUB_REF_NAME" == v0.4.5.0 ]]; then
+            export RELEASE_PROFILES=ubuntu22.04-x86_64:kylin10sp3-x86_64:ubuntu22.04-x86_64-p900:kylin10sp3-x86_64-p900:kylin11-x86_64-p900
+          fi
+          bash scripts/github-release.sh
 
       - name: Publish GitHub Release
         env:
@@ -43,7 +56,11 @@ jobs:
               gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$old_id"
             fi
           fi
-          gh release create "$GITHUB_REF_NAME" release/* \
+          flags=()
+          if [[ "${TEST_RELEASE:-}" == true ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" release/* "${flags[@]}" \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
             --notes-file "$notes_file"
@@ -52,4 +69,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" --json isDraft,assets | jq -e '.isDraft == false and (.assets | length == 8)'
+          gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease,assets | jq -e --argjson test "${TEST_RELEASE:-false}" '.isDraft == false and .isPrerelease == $test and (.assets | length == 8)'

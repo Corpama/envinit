@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -93,20 +95,23 @@ type tableItem struct {
 }
 
 type policyTableModel struct {
-	bundle   []byte
-	data     configure.PolicyEditorData
-	items    []tableItem
-	selected int
-	top      int
-	width    int
-	height   int
-	input    bool
-	draft    []rune
-	cursor   int
-	pendingG bool
-	status   string
-	canceled bool
-	saved    bool
+	materials map[string][]string
+	choices   []string
+	choice    int
+	bundle    []byte
+	data      configure.PolicyEditorData
+	items     []tableItem
+	selected  int
+	top       int
+	width     int
+	height    int
+	input     bool
+	draft     []rune
+	cursor    int
+	pendingG  bool
+	status    string
+	canceled  bool
+	saved     bool
 }
 
 func newPolicyTableModel(bundle []byte) (policyTableModel, error) {
@@ -205,6 +210,12 @@ func (m *policyTableModel) beginEdit() {
 	m.draft = []rune(m.items[m.selected].row.Current)
 	m.cursor = len(m.draft)
 	m.status = "输入新值；Enter 应用，Esc 放弃。布尔/数字可直接输入，列表请输入 JSON。"
+	m.choices = m.materials[m.items[m.selected].row.Path]
+	// Keep custom/absent paths in the editable field rather than preselecting a replacement.
+	m.choice = slices.Index(m.choices, string(m.draft))
+	if m.choice < 0 {
+		m.choice = len(m.choices)
+	}
 }
 
 func (m *policyTableModel) commitEdit() {
@@ -256,6 +267,26 @@ func (m policyTableModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.ensureVisible()
 	case tea.KeyMsg:
+		if len(m.choices) != 0 {
+			switch msg.String() {
+			case "up", "k":
+				m.choice = max(0, m.choice-1)
+			case "down", "j":
+				m.choice = min(len(m.choices), m.choice+1)
+			case "enter":
+				choices := m.choices
+				m.choices = nil
+				if m.choice < len(choices) {
+					m.draft = []rune(choices[m.choice])
+					m.cursor = len(m.draft)
+					m.commitEdit()
+				}
+			case "esc", "ctrl+c":
+				m.choices = nil
+				m.cancelEdit()
+			}
+			return m, nil
+		}
 		if m.input {
 			m.updateInput(msg)
 			break
@@ -378,6 +409,24 @@ func (m policyTableModel) View() string {
 	}
 	if m.height <= 0 {
 		m.height = 30
+	}
+	if len(m.choices) != 0 {
+		row := m.items[m.selected].row
+		lines := []string{"物料 · " + row.Label, "↑↓ 选择 · Enter 应用 · Esc 返回", "当前: " + row.Current}
+		page := max(1, m.height-len(lines))
+		start := max(0, m.choice-page+1)
+		for i := start; i < min(len(m.choices)+1, start+page); i++ {
+			label := "手工编辑路径"
+			if i < len(m.choices) {
+				label = path.Base(m.choices[i])
+			}
+			marker := "  "
+			if i == m.choice {
+				marker = "▸ "
+			}
+			lines = append(lines, marker+label)
+		}
+		return fitTableView(lines, m.width, m.height)
 	}
 	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205")).Render("config · 配置参数表")
 	subtitle := "Enter 编辑 · Ctrl+S 下一页 · ↑↓/jk 移动 · Space 折叠 · PgUp/PgDn 翻页 · gg/G 首末 · q 取消"
@@ -537,11 +586,12 @@ func truncateCell(value string, width int) string {
 	return string(out) + "…"
 }
 
-func runPolicyTable(bundle []byte) ([]byte, string, error) {
+func runPolicyTable(bundle []byte, materials map[string][]string) ([]byte, string, error) {
 	model, err := newPolicyTableModel(bundle)
 	if err != nil {
 		return nil, "", err
 	}
+	model.materials = materials
 	program := tea.NewProgram(model, tea.WithAltScreen())
 	result, err := program.Run()
 	if err != nil {
