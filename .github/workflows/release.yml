@@ -20,7 +20,7 @@ jobs:
 
       - name: Identify test release
         run: |
-          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.0$ ]]; then
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.0$ || "$GITHUB_REF_NAME" == v0.4.5.1 ]]; then
             echo 'TEST_RELEASE=true' >> "$GITHUB_ENV"
           fi
 
@@ -34,9 +34,6 @@ jobs:
         run: |
           if [[ "${TEST_RELEASE:-}" == true ]]; then
             export COS_RELEASE_KEEP=0
-          fi
-          if [[ "$GITHUB_REF_NAME" == v0.4.5.0 ]]; then
-            export RELEASE_PROFILES=ubuntu22.04-x86_64:kylin10sp3-x86_64:ubuntu22.04-x86_64-p900:kylin10sp3-x86_64-p900:kylin11-x86_64-p900
           fi
           bash scripts/github-release.sh
 
@@ -70,3 +67,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease,assets | jq -e --argjson test "${TEST_RELEASE:-false}" '.isDraft == false and .isPrerelease == $test and (.assets | length == 8)'
+
+      - name: Withdraw superseded v0.4.5.0 test release
+        if: github.ref_name == 'v0.4.5.1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./release/env_tool_downloader-linux-amd64 --list-profiles > "$RUNNER_TEMP/live-profiles" 2> "$RUNNER_TEMP/catalog-log"
+          if grep -F '使用内置发布清单' "$RUNNER_TEMP/catalog-log"; then exit 1; fi
+          grep -F 'kylin11-x86_64-p900 [P900]' "$RUNNER_TEMP/live-profiles"
+          gh release delete v0.4.5.0 --yes

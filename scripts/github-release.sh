@@ -13,7 +13,6 @@ COS_ENDPOINT="${COS_ENDPOINT:-cos.${COS_REGION}.myqcloud.com}"
 COS_RELEASE_UPLOAD_ENDPOINT="${COS_RELEASE_UPLOAD_ENDPOINT:-cos.accelerate.myqcloud.com}"
 COS_RELEASE_PREFIX="${COS_RELEASE_PREFIX:-env_init/releases}"
 COS_RELEASE_KEEP="${COS_RELEASE_KEEP:-2}"
-RELEASE_PROFILES="${RELEASE_PROFILES:-ubuntu22.04-x86_64:kylin10sp3-x86_64:ubuntu22.04-x86_64-p900:kylin10sp3-x86_64-p900}"
 COS_PROFILE_PREFIX="${COS_PROFILE_PREFIX:-env_init/data/profiles}"
 
 : "${COS_SECRET_ID:?Please configure COS_SECRET_ID in GitHub Actions repository secrets}"
@@ -70,36 +69,9 @@ if [[ -n "${COS_SESSION_TOKEN:-}" ]]; then
   COSCLI_AUTH_ARGS+=(--token "$COS_SESSION_TOKEN")
 fi
 
-profile_name() {
-	case "$1" in
-		ubuntu22.04-x86_64) printf 'Ubuntu 22.04 x86_64 (P800)' ;;
-		kylin10sp3-x86_64) printf 'Kylin V10 SP3 x86_64 (P800)' ;;
-		ubuntu22.04-x86_64-p900) printf 'Ubuntu 22.04 x86_64 (P900)' ;;
-		kylin10sp3-x86_64-p900) printf 'Kylin V10 SP3 x86_64 (P900)' ;;
-		kylin11-x86_64-p900) printf 'Kylin V11 2503 x86_64 (P900)' ;;
-		*) printf '%s' "$1" ;;
-	esac
-}
-
-profile_description() {
-	case "${1%-p900}" in
-		ubuntu22.04-x86_64) printf 'Ubuntu apt/deb material profile' ;;
-		kylin10sp3-x86_64|kylin11-x86_64) printf 'Kylin yum/rpm material profile' ;;
-		*) printf 'Custom material profile' ;;
-	esac
-}
-
-profile_bundle_template() {
-	if [[ "$1" == kylin11-x86_64-p900 ]]; then
-		printf 'examples/bundle.kylin10sp3.sample.json'
-		return
-	fi
-	case "${1%-p900}" in
-		ubuntu22.04-x86_64) printf 'examples/bundle.ubuntu22.sample.json' ;;
-		kylin10sp3-x86_64) printf 'examples/bundle.kylin10sp3.sample.json' ;;
-		*) return 1 ;;
-	esac
-}
+jq -e '.profiles | length > 0 and (map(.id) | unique | length) == length and all(.[];
+  (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]*$")) and (.model | type == "string" and length > 0) and
+  (.name | type == "string" and length > 0) and (.templates | type == "array" and length > 0))' profiles.json >/dev/null
 
 upload_file() {
   local local_path="$1"
@@ -181,37 +153,21 @@ BASE_ASSET_JSON="$(
     --arg sha256 "$BASE_PACKAGE_SHA256" \
     '{name: $name, path: $path, sha256: $sha256}'
 )"
-INVENTORY_ASSET_JSON="$(
-  jq -nc \
-    --arg name "planning/inventory.csv" \
-    --arg path "$INVENTORY_KEY" \
-    --arg sha256 "$INVENTORY_SHA256" \
-    '{name: $name, path: $path, sha256: $sha256}'
-)"
 
-IFS=':' read -r -a PROFILE_IDS <<<"$RELEASE_PROFILES"
-PROFILE_ENTRIES=()
+if [[ -n "${RELEASE_PROFILES:-}" ]]; then
+  IFS=':' read -r -a PROFILE_IDS <<<"$RELEASE_PROFILES"
+else
+  mapfile -t PROFILE_IDS < <(jq -r --argjson test "${TEST_RELEASE:-false}" '.profiles[] | select($test or (.test_only != true)) | .id' profiles.json)
+fi
 VERIFY_KEYS=("$BASE_KEY" "$INVENTORY_KEY")
 go build -o "${TOOLS_DIR}/cosindex" ./cmd/cosindex
 for profile_id in "${PROFILE_IDS[@]}"; do
   [[ -n "$profile_id" ]] || continue
 
-  bundle_template="$(profile_bundle_template "$profile_id")"
-  if [[ ! -f "$bundle_template" ]]; then
-    echo "error: missing bundle template for ${profile_id}: ${bundle_template}" >&2
-    exit 1
-  fi
-
+  definition=$(jq -ce --arg id "$profile_id" '.profiles[] | select(.id == $id)' profiles.json)
+  mapfile -t templates < <(jq -r '.templates[]' <<<"$definition")
   BUNDLE_RELEASE_PATH="${WORK_ROOT}/bundle-${profile_id}.json"
-  if [[ "$profile_id" == *-p900 ]]; then
-    templates=("$bundle_template" examples/bundle.p900.defaults.json)
-    if [[ "$profile_id" == kylin11-x86_64-p900 ]]; then
-      templates+=(examples/bundle.kylin11.p900.overrides.json)
-    fi
-    jq -s 'reduce .[] as $template ({}; . * $template)' "${templates[@]}" > "$BUNDLE_RELEASE_PATH"
-  else
-    cp "$bundle_template" "$BUNDLE_RELEASE_PATH"
-  fi
+  jq -s 'reduce .[] as $template ({}; . * $template)' "${templates[@]}" > "$BUNDLE_RELEASE_PATH"
   BUNDLE_SHA256="$(sha256sum "$BUNDLE_RELEASE_PATH" | awk '{print $1}')"
   PROFILE_RELEASE="${RELEASE_ROOT}/${RELEASE_TAG}/${profile_id}"
   BUNDLE_KEY="${PROFILE_RELEASE}/bundle.json"
@@ -225,42 +181,22 @@ for profile_id in "${PROFILE_IDS[@]}"; do
   printf '%s  %s\n' "$BUNDLE_SHA256" "${profile_id}/bundle.json" >> "${RELEASE_DIR}/SHA256SUMS"
   upload_file "$BUNDLE_RELEASE_PATH" "$BUNDLE_KEY"
 
-  PROFILE_ENTRIES+=("$(
-    jq -nc \
-      --arg id "$profile_id" \
-      --arg name "$(profile_name "$profile_id")" \
-      --arg description "$(profile_description "$profile_id")" \
-      --arg material_root "$MATERIAL_ROOT" \
-      --arg index_path "$INDEX_KEY" --arg index_sha256 "$INDEX_SHA256" \
-      --arg bundle_path "$BUNDLE_KEY" \
-      --arg bundle_sha256 "$BUNDLE_SHA256" \
-      --argjson inventory "$INVENTORY_ASSET_JSON" \
-      '{
-        id: $id,
-        name: $name,
-        description: $description,
-        material_root: $material_root,
-        material_index: {path: $index_path, sha256: $index_sha256},
-        assets: [],
-        bundle: {name: "planning/bundle.json", path: $bundle_path, sha256: $bundle_sha256},
-        inventory: $inventory
-      }'
-  )")
   VERIFY_KEYS+=("$BUNDLE_KEY" "$INDEX_KEY")
-
-  # Profile material is intentionally not read or repackaged during release.
-  # The downloader consumes material_root and assembles data/ on demand.
-  rm -f "$BUNDLE_RELEASE_PATH"
 done
 
+python3 scripts/profile-catalog.py --staged "$WORK_ROOT" "$RELEASE_TAG" "${PROFILE_IDS[@]}" > "${WORK_ROOT}/profiles.json"
 MANIFEST_PATH="${RELEASE_DIR}/manifest.json"
-printf '%s\n' "${PROFILE_ENTRIES[@]}" | jq -s \
-  --arg version "$RELEASE_TAG" \
+jq \
   --argjson base "$BASE_ASSET_JSON" \
   --arg bucket "$COS_BUCKET" --arg region "$COS_REGION" --arg endpoint "$COS_ENDPOINT" \
-  '{version: $version, store: {provider: "cos", bucket: $bucket, region: $region, endpoint: $endpoint}, base: $base, profiles: .}' \
+  '. + {store: {provider: "cos", bucket: $bucket, region: $region, endpoint: $endpoint}, base: $base}' "${WORK_ROOT}/profiles.json" \
   > "$MANIFEST_PATH"
 MANIFEST_JSON_B64="$(base64 < "$MANIFEST_PATH" | tr -d '\n')"
+
+# Publish the menu only after all referenced templates and indices are available.
+catalog_key="${RELEASE_ROOT}/${RELEASE_TAG}/profiles.json"
+upload_file "${WORK_ROOT}/profiles.json" "$catalog_key"
+VERIFY_KEYS+=("$catalog_key")
 
 echo "==> Verifying anonymous access to COS release objects"
 for key in "${VERIFY_KEYS[@]}"; do

@@ -91,6 +91,7 @@ type releaseManifest struct {
 }
 
 type manifestProfile struct {
+	Model         string          `json:"model,omitempty"`
 	MaterialIndex manifestAsset   `json:"material_index,omitempty"`
 	ID            string          `json:"id"`
 	Name          string          `json:"name"`
@@ -123,7 +124,7 @@ func main() {
 	output := flag.String("output", "", "Output tar path, defaults to the release package name")
 	outputDir := flag.String("output-dir", defaultOutputDir, "Delivery directory for all profile files (created if missing)")
 	profile := flag.String("profile", "", "Delivery profile ID to download, for example kylin10sp3-x86_64")
-	listProfiles := flag.Bool("list-profiles", false, "List delivery profiles in the embedded manifest")
+	listProfiles := flag.Bool("list-profiles", false, "List available delivery models and profiles")
 	version := flag.Bool("version", false, "Print downloader release version and exit")
 	jobs := flag.Int("jobs", 6, "Concurrent material file downloads")
 	flag.Parse()
@@ -184,6 +185,14 @@ func run(opts runOptions) error {
 		return err
 	}
 	if rawManifest != "" {
+		if manifest.Store != nil {
+			live, err := fetchProfiles(manifest)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "读取 COS profiles.json 失败，使用内置发布清单：%v\n", err)
+			} else {
+				manifest.Profiles = live
+			}
+		}
 		if isInteractiveDownloader() && opts.Profile == "" && !opts.ListProfiles {
 			return runManifestTUI(opts, manifest)
 		}
@@ -426,6 +435,9 @@ func printProfiles(w io.Writer, manifest releaseManifest) {
 	fmt.Fprintf(w, "Available delivery profiles for env_tool %s:\n", valueOrDefault(manifest.Version, releaseVersion))
 	for idx, profile := range manifest.Profiles {
 		line := fmt.Sprintf("  %d. %s", idx+1, profile.ID)
+		if profile.Model != "" {
+			line += " [" + profile.Model + "]"
+		}
 		if strings.TrimSpace(profile.Name) != "" {
 			line += " - " + strings.TrimSpace(profile.Name)
 		}
@@ -452,8 +464,24 @@ func selectProfile(manifest releaseManifest, requested string, stdin io.Reader, 
 	if stdinIsNonInteractiveFile(stdin) {
 		return manifestProfile{}, errors.New("--profile is required in non-interactive mode; stdin is not a terminal, so no profile prompt can be answered")
 	}
-	fmt.Fprintln(stdout, "请选择本次交付系统：")
-	for idx, profile := range manifest.Profiles {
+	reader, ok := stdin.(*bufio.Reader)
+	if !ok {
+		reader = bufio.NewReader(stdin)
+	}
+	profiles := manifest.Profiles
+	if models := modelMenu(profiles); len(models) != 0 {
+		model, err := chooseEntry(models, "机型", reader, stdout)
+		if err != nil {
+			return manifestProfile{}, err
+		}
+		profiles = systemsForModel(profiles, model.ID)
+	}
+	return chooseEntry(profiles, "交付系统", reader, stdout)
+}
+
+func chooseEntry(profiles []manifestProfile, label string, reader *bufio.Reader, stdout io.Writer) (manifestProfile, error) {
+	fmt.Fprintf(stdout, "请选择本次%s：\n", label)
+	for idx, profile := range profiles {
 		label := profile.ID
 		if strings.TrimSpace(profile.Name) != "" {
 			label = strings.TrimSpace(profile.Name)
@@ -464,18 +492,13 @@ func selectProfile(manifest releaseManifest, requested string, stdin io.Reader, 
 			fmt.Fprintf(stdout, "%d. %s\n", idx+1, label)
 		}
 	}
-	fmt.Fprint(stdout, "请输入序号或 profile ID: ")
-
-	reader, ok := stdin.(*bufio.Reader)
-	if !ok {
-		reader = bufio.NewReader(stdin)
-	}
+	fmt.Fprint(stdout, "请输入序号或 ID: ")
 	line, err := reader.ReadString('\n')
 	if err != nil && (err != io.EOF || strings.TrimSpace(line) == "") {
 		return manifestProfile{}, fmt.Errorf("read profile selection: %w", err)
 	}
 	choice := strings.TrimSpace(line)
-	for idx, profile := range manifest.Profiles {
+	for idx, profile := range profiles {
 		if choice == profile.ID || choice == fmt.Sprintf("%d", idx+1) {
 			return profile, nil
 		}

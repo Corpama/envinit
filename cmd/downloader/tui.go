@@ -13,6 +13,9 @@ import (
 type downloaderTUI struct {
 	manifest   releaseManifest
 	profiles   []manifestProfile
+	models     []manifestProfile
+	model      string
+	modelIndex int
 	selected   int
 	outputDir  string
 	jobs       int
@@ -29,33 +32,21 @@ type downloaderTUI struct {
 	err        error
 	width      int
 	height     int
-	start      func(int) tea.Cmd
+	start      func(manifestProfile) tea.Cmd
 }
 
 func runManifestTUI(opts runOptions, manifest releaseManifest) error {
-	selected := 0
-	if opts.Profile != "" {
-		found := false
-		for i, p := range manifest.Profiles {
-			if p.ID == opts.Profile {
-				selected = i
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("unknown profile %q; run with --list-profiles to see supported profiles", opts.Profile)
-		}
-	}
 	m := downloaderTUI{
-		manifest: manifest, profiles: manifest.Profiles, selected: selected,
+		manifest: manifest, profiles: manifest.Profiles, models: modelMenu(manifest.Profiles),
 		outputDir: normalizedOutputDir(opts.OutputDir), jobs: opts.Jobs,
 		phase: "选择交付系统",
 	}
+	if len(m.models) != 0 {
+		m.profiles = m.models
+	}
 	var program *tea.Program
-	m.start = func(index int) tea.Cmd {
+	m.start = func(profile manifestProfile) tea.Cmd {
 		return func() tea.Msg {
-			profile := manifest.Profiles[index]
 			reporter := &tuiReporter{send: program.Send}
 			err := downloadSelectedProfile(opts, manifest, profile, reporter)
 			if err != nil {
@@ -115,11 +106,24 @@ func (m downloaderTUI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "enter":
 			if !m.started {
+				p := m.profiles[m.selected]
+				if len(m.models) != 0 && m.model == "" {
+					m.model, m.modelIndex = p.ID, m.selected
+					m.profiles = systemsForModel(m.manifest.Profiles, m.model)
+					m.selected = 0
+					return m, nil
+				}
 				m.started = true
 				m.phase = "准备下载"
-				return m, m.start(m.selected)
+				return m, m.start(p)
 			}
-		case "esc", "q", "ctrl+c":
+		case "esc":
+			if !m.started && m.model != "" {
+				m.model, m.profiles, m.selected = "", m.models, m.modelIndex
+				return m, nil
+			}
+			fallthrough
+		case "q", "ctrl+c":
 			m.cancelled = true
 			return m, tea.Quit
 		}
@@ -164,8 +168,17 @@ func (m downloaderTUI) View() string {
 		lines = append(lines, cyan.Render(strings.Repeat("─", minInt(62, innerWidth))))
 	}
 	if !m.started {
-		lines = append(lines, styled(base.Bold(true), "选择交付系统"), "")
-		for i, p := range m.profiles {
+		title, hint := "选择交付系统", "↑/↓ 选择 · Enter 开始 · Esc 退出"
+		if m.model != "" {
+			title, hint = m.model+" · 选择交付系统", "↑/↓ 选择 · Enter 开始 · Esc 返回机型"
+		} else if len(m.models) != 0 {
+			title, hint = "选择机型", "↑/↓ 选择 · Enter 选择系统 · Esc 退出"
+		}
+		lines = append(lines, styled(base.Bold(true), title), "")
+		page := maxInt(1, height-len(lines)-5)
+		first := maxInt(0, m.selected-page+1)
+		for i := first; i < minInt(len(m.profiles), first+page); i++ {
+			p := m.profiles[i]
 			mark := "  "
 			if i == m.selected {
 				mark = "▸ "
@@ -185,7 +198,7 @@ func (m downloaderTUI) View() string {
 				lines = append(lines, styled(dim, "     "+p.Description))
 			}
 		}
-		lines = append(lines, "", styled(dim, "↑/↓ 选择 · Enter 开始 · Esc 退出"))
+		lines = append(lines, "", styled(dim, hint))
 	} else {
 		lines = append(lines, styled(cyan, m.phase), styled(dim, "目录: "+m.outputDir))
 		if m.detail != "" {

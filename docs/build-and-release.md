@@ -156,7 +156,7 @@ unset DOWNLOADER_LDFLAGS
 | `COS_RELEASE_PREFIX` | `env_init/releases` |
 | `COS_RELEASE_KEEP` | `2`，按 `sort -V` 排序，只保留最新两个可识别版本目录，不按发布时间 |
 | `COS_PROFILE_PREFIX` | `env_init/data/profiles` |
-| `RELEASE_PROFILES` | 默认包含 Ubuntu、麒麟各自的 P800 和 P900，共四项，以冒号分隔。P800 沿用原 ID，P900 在同系统 ID 后加 `-p900` |
+| `RELEASE_PROFILES` | 可用冒号分隔的 ID 显式选取子集。默认从仓库根目录 `profiles.json` 读取，正式发布排除 `test_only: true` 的项，测试版包含这些项。机型以 `model` 为准，与目录名无关。 |
 | `RUNNER_TEMP` | 临时工作目录的父目录；未设置时使用仓库 `.release-work/` |
 
 只在 GitHub Settings 新建同名 Variables **不会自动覆盖**这些默认值；要改变 CI 行为，需在 workflow 的组装步骤 `env` 中显式传值。人工流程则 `export` 对应变量。
@@ -166,6 +166,20 @@ unset DOWNLOADER_LDFLAGS
 每个 profile 的长期物料前缀必须非空，并与各自 bundle 中的路径一致。P900 在系统模板上合并 `examples/bundle.p900.defaults.json` 以选择默认 XRE、固件及 XCCL；`evaluation_mode=disabled` 表示执行性能测试但不套用 P800 达标线。发布端按前缀分页列出对象、生成索引；脚本对上传的轻量文件做匿名 HEAD 检查，不下载所有大文件。下载电脑仅需通过 HTTPS 访问区域桶域名；桶无需允许匿名 List。
 
 ### 5.2 发布产物分布
+
+**维护机型和系统：** 只编辑仓库根目录的 `profiles.json`。每项有稳定的物料目录 `id`、显式机型 `model`、展示给用户的系统名 `name`、按合并顺序排列的 `templates`，可设 `test_only`。同一机型可有多个系统，排列顺序即菜单顺序。不要把已有 ID 改作另一套物料，以免影响项目续传。
+
+发布时自动生成 `env_init/releases/<tag>/profiles.json`：将上述定义解析为该版本可用的 profile、模板和物料索引的对象键及 SHA-256。新版 downloader 每次下载、列举或直接指定 profile 时匿名 GET 此对象，无需列桶；机型和系统分两步选择，Esc 返回上一级。请求失败或清单无效时提示并使用内置发布快照。`config` 和 `--version` 保持离线。
+
+**只更新已发版本的菜单**：准备好该 tag 下的 `<id>/bundle.json`、`<id>/materials.json` 和 `inventory.csv`，以及 `data/profiles/<id>/` 下的实际物料。修改源 `profiles.json` 后，以下命令读取已准备的线上模板和索引，生成摘要并一次性更新菜单，不需要重发程序。已发的旧版 downloader 不会自动获得这一功能。
+
+```bash
+tag=v0.4.5.1
+catalog=$(mktemp)
+python3 scripts/profile-catalog.py "$tag" > "$catalog" && \
+  coscli cp "$catalog" "cos://wxq/env_init/releases/$tag/profiles.json"
+rm -f "$catalog"
+```
 
 | 位置 | 内容 |
 | --- | --- |
