@@ -21,7 +21,6 @@ func p900Config(t *testing.T) spec.CheckXCCLConfig {
 			t.Fatalf("write artifact: %v", err)
 		}
 	}
-	enableXDR := true
 	return spec.CheckXCCLConfig{
 		Enabled:      true,
 		MPICHArchive: mpichArchive,
@@ -33,18 +32,13 @@ func p900Config(t *testing.T) spec.CheckXCCLConfig {
 		StepFactor:   2,
 		Iterations:   20,
 		Timeout:      600,
-		Supernode:    true,
-		EnableXDR:    &enableXDR,
 		Environment: map[string]string{
 			"BKCL_SWITCH_TOPO":    "1",
-			"BKCL_RDMA_VERBS":     "1",
 			"BKCL_TREE_THRESHOLD": "0",
 			"BKCL_MNXLINK":        "1",
 			"BKCL_SWITCH_ONLY":    "1",
 			"BKCL_USE_SWITCH":     "0,1,2,3",
 			"BKCL_TIMEOUT":        "600",
-			"BKCL_ENABLE_XDR":     "1",
-			"BKCL_USE_XDR_COPY":   "1",
 		},
 	}
 }
@@ -62,20 +56,17 @@ func TestXCCLPresetFollowsCardModel(t *testing.T) {
 	}
 }
 
-func TestP900RequiresSupernode(t *testing.T) {
+func TestP900DoesNotReadTheP800PCIeSwitchField(t *testing.T) {
 	cfg := p900Config(t)
-	cfg.Supernode = false
-	err := validateXCCLConfigForPreset(cfg, xcclPresetP900)
-	if err == nil || !strings.Contains(err.Error(), "supernode") {
-		t.Fatalf("P900 without supernode must fail loudly: %v", err)
+	cfg.P800PCIeSwitch = true
+	if err := validateXCCLConfigForPreset(cfg, xcclPresetP900); err != nil {
+		t.Fatalf("P900 must accept the field and simply ignore it: %v", err)
 	}
-	cfg.Test = "all_reduce"
-	cfg.DataType = "fp16"
-	// The P800 preset keeps these variables managed by envinit, so a P800
-	// bundle must not carry the P900 environment set.
-	cfg.Environment = map[string]string{"BKCL_MNXLINK": "1", "BKCL_SWITCH_ONLY": "1"}
-	if err := validateXCCLConfigForPreset(cfg, xcclPresetP800); err != nil {
-		t.Fatalf("P800 must not require supernode: %v", err)
+	plan := xcclTargetPlan{XPUCount: 8}
+	env := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", false, xcclPresetP900)
+	// P900 is switch-only by definition and writes the variable itself.
+	if env["BKCL_SWITCH_TOPO"] != "1" {
+		t.Fatalf("P900 switch topology must come from the bundle environment: %v", env)
 	}
 }
 
@@ -105,11 +96,8 @@ func TestP900RequiresSwitchFabricEnvironment(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "BKCL_SWITCH_TOPO") || !strings.Contains(err.Error(), "BKCL_MNXLINK") {
 		t.Fatalf("P900 must fail when the switch-fabric tuning is not visible in the bundle: %v", err)
 	}
-	// P800 keeps injecting these values itself.
-	delete(cfg.Environment, "BKCL_SWITCH_TOPO")
-	delete(cfg.Environment, "BKCL_MNXLINK")
+	// P800 has no such requirement.
 	cfg.Environment = map[string]string{"BKCL_TREE_THRESHOLD": "0", "BKCL_SWITCH_ONLY": "1"}
-	cfg.Supernode = false
 	cfg.Test = "all_reduce"
 	cfg.DataType = "fp16"
 	if err := validateXCCLConfigForPreset(cfg, xcclPresetP800); err != nil {
@@ -121,19 +109,18 @@ func TestP900EnvironmentOwnsConstantTuning(t *testing.T) {
 	cfg := p900Config(t)
 	cfg.UseSwitch = "0"
 	cfg.Timeout = 120
-	enableXDR := false
-	cfg.EnableXDR = &enableXDR
 	plan := xcclTargetPlan{XPUCount: 8, RDMANICOrder: []string{"ens11np0"}, Switch10Bit: "0", FISocketsIface: "bond0"}
 	env := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", true, xcclPresetP900)
 	for key, want := range map[string]string{
 		// Written in the bundle, so the bundle value is what gets exported.
 		"BKCL_USE_SWITCH":     "0,1,2,3",
 		"BKCL_TIMEOUT":        "600",
-		"BKCL_ENABLE_XDR":     "1",
-		"BKCL_USE_XDR_COPY":   "1",
 		"BKCL_SWITCH_TOPO":    "1",
-		"BKCL_RDMA_VERBS":     "1",
 		"BKCL_TREE_THRESHOLD": "0",
+		// Multi-host defaults from the program.
+		"BKCL_RDMA_VERBS":   "1",
+		"BKCL_ENABLE_XDR":   "1",
+		"BKCL_USE_XDR_COPY": "1",
 		// Still resolved per host.
 		"BKCL_SWITCH_10BIT": "0",
 		"FI_SOCKETS_IFACE":  "bond0",
@@ -144,17 +131,56 @@ func TestP900EnvironmentOwnsConstantTuning(t *testing.T) {
 	}
 }
 
+func TestScopeDecidesVerbsAndXDR(t *testing.T) {
+	cfg := p900Config(t)
+	plan := xcclTargetPlan{XPUCount: 8}
+	single := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", false, xcclPresetP900)
+	for _, key := range []string{"BKCL_RDMA_VERBS", "BKCL_ENABLE_XDR", "BKCL_USE_XDR_COPY"} {
+		if _, ok := single[key]; ok {
+			t.Fatalf("single-host run must not export %s: %v", key, single)
+		}
+	}
+	multi := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", true, xcclPresetP900)
+	for _, key := range []string{"BKCL_RDMA_VERBS", "BKCL_ENABLE_XDR", "BKCL_USE_XDR_COPY"} {
+		if multi[key] != "1" {
+			t.Fatalf("multi-host run must export %s=1: %v", key, multi)
+		}
+	}
+	// The bundle environment still wins over the scope default.
+	cfg.Environment["BKCL_ENABLE_XDR"] = "0"
+	multi = xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", true, xcclPresetP900)
+	if multi["BKCL_ENABLE_XDR"] != "0" {
+		t.Fatalf("bundle environment must win over the scope default: %v", multi)
+	}
+}
+
+func TestP800PCIeSwitchAddsSwitchTopology(t *testing.T) {
+	cfg := spec.CheckXCCLConfig{Timeout: 120, Environment: map[string]string{}}
+	plan := xcclTargetPlan{XPUCount: 8}
+	env := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", true, xcclPresetP800)
+	if _, ok := env["BKCL_SWITCH_TOPO"]; ok {
+		t.Fatalf("a plain P800 machine must not export BKCL_SWITCH_TOPO: %v", env)
+	}
+	cfg.P800PCIeSwitch = true
+	env = xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", true, xcclPresetP800)
+	if env["BKCL_SWITCH_TOPO"] != "1" {
+		t.Fatalf("p800_pcie_switch must export BKCL_SWITCH_TOPO=1: %v", env)
+	}
+	single := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", false, xcclPresetP800)
+	if single["BKCL_SWITCH_TOPO"] != "1" || single["BKCL_TREE_THRESHOLD"] != "0" {
+		t.Fatalf("single-host PCIe switch machine must disable the tree: %v", single)
+	}
+}
+
 func TestP900FallsBackToFieldsWithoutEnvironment(t *testing.T) {
 	cfg := p900Config(t)
 	delete(cfg.Environment, "BKCL_USE_SWITCH")
 	delete(cfg.Environment, "BKCL_TIMEOUT")
-	delete(cfg.Environment, "BKCL_ENABLE_XDR")
-	delete(cfg.Environment, "BKCL_USE_XDR_COPY")
 	cfg.UseSwitch = "0,2"
 	cfg.Timeout = 300
 	plan := xcclTargetPlan{XPUCount: 8}
 	env := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", true, xcclPresetP900)
-	if env["BKCL_USE_SWITCH"] != "0,2" || env["BKCL_TIMEOUT"] != "300" || env["BKCL_ENABLE_XDR"] != "1" || env["BKCL_USE_XDR_COPY"] != "1" {
+	if env["BKCL_USE_SWITCH"] != "0,2" || env["BKCL_TIMEOUT"] != "300" {
 		t.Fatalf("field fallback changed: %v", env)
 	}
 }

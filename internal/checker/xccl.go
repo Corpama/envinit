@@ -388,9 +388,6 @@ func validateXCCLConfigForPreset(cfg spec.CheckXCCLConfig, preset xcclPreset) er
 		return errors.New("bundle check.xccl min_bytes, max_bytes, and data_type must not be empty")
 	}
 	if p900 {
-		if !cfg.Supernode {
-			return errors.New("the P900 XCCL preset requires bundle check.xccl.supernode=true; it enables BKCL_SWITCH_TOPO and BKCL_RDMA_VERBS, which the P900 scripts always export")
-		}
 		if _, err := xcclP900OperatorList(cfg); err != nil {
 			return err
 		}
@@ -424,17 +421,15 @@ func validateXCCLConfigForPreset(cfg spec.CheckXCCLConfig, preset xcclPreset) er
 			return errors.New("bundle check.xccl.min_bus_bandwidth_gbs must be positive in manual evaluation mode")
 		}
 	}
-	protected := map[string]bool{
-		"PATH": true, "LD_LIBRARY_PATH": true, "XPU_HOME": true, "XPU_VISIBLE_DEVICES": true, "CUDA_VISIBLE_DEVICES": true,
-		"BKCL_TIMEOUT": true, "BKCL_ENABLE_XDR": true,
-		"BKCL_RDMA_NICS": true, "BKCL_FORCE_RDMA_NICS_ORDER": true, "BKCL_SOCKET_IFNAME": true,
-		"MPIR_CVAR_CH3_INTERFACE_HOSTNAME": true, "MPICH_INTERFACE_HOSTNAME": true,
-		"BKCL_SWITCH_TOPO": true, "BKCL_RDMA_VERBS": true,
+	// Only values envinit resolves per host or per run are protected. Every
+	// constant tuning value, including BKCL_TIMEOUT, BKCL_ENABLE_XDR,
+	// BKCL_SWITCH_TOPO and BKCL_RDMA_VERBS, can be written in the bundle
+	// environment and wins over the program default.
+	protected := map[string]bool{}
+	for _, key := range xcclManagedEnvironment {
+		protected[key] = true
 	}
 	if p900 {
-		// Only values resolved per host or per run stay managed on P900; every
-		// constant tuning value belongs in check.xccl.environment.
-		protected = map[string]bool{}
 		for _, key := range xcclP900ManagedEnvironment {
 			protected[key] = true
 		}
@@ -1310,11 +1305,13 @@ func xcclManagedRankEnvironmentForPreset(cfg spec.CheckXCCLConfig, plan xcclTarg
 		// choosing the address advertised in each rank's businesscard.
 		env["MPICH_INTERFACE_HOSTNAME"] = plan.MPIInterfaceIP
 	}
-	if cfg.EnableXDR != nil && *cfg.EnableXDR {
-		env["BKCL_ENABLE_XDR"] = "1"
-	}
 	multiHostDefaults := xcclMultiHostEnvironmentDefaults()
 	if multiHost {
+		// Cross-host traffic needs the RDMA verbs path and XDR, so both presets
+		// default them on for a multi-host run. A single-host run needs neither.
+		env["BKCL_RDMA_VERBS"] = "1"
+		env["BKCL_ENABLE_XDR"] = "1"
+		env["BKCL_USE_XDR_COPY"] = "1"
 		// The P900 scripts drive a switch-only fabric and set their own tuning
 		// in the bundle environment, so the P800 multi-host defaults must not
 		// leak into the P900 preset.
@@ -1326,15 +1323,11 @@ func xcclManagedRankEnvironmentForPreset(cfg spec.CheckXCCLConfig, plan xcclTarg
 		visibleDevices := xcclPlanVisibleDevices(plan)
 		env["CUDA_VISIBLE_DEVICES"] = visibleDevices
 		env["XPU_VISIBLE_DEVICES"] = visibleDevices
-		if cfg.EnableXDR != nil && *cfg.EnableXDR {
-			env["BKCL_USE_XDR_COPY"] = "1"
-		}
 	}
-	if cfg.Supernode && !p900 {
-		// P900 keeps this tuning in check.xccl.environment so operators can see
-		// every exported constant in one place.
+	if cfg.P800PCIeSwitch && !p900 {
+		// Only a P800 machine whose XPUs sit behind a C2C switch builds links by
+		// switch topology. P900 writes this in check.xccl.environment instead.
 		env["BKCL_SWITCH_TOPO"] = "1"
-		env["BKCL_RDMA_VERBS"] = "1"
 		if !multiHost {
 			env["BKCL_TREE_THRESHOLD"] = "0"
 		}
@@ -1342,14 +1335,6 @@ func xcclManagedRankEnvironmentForPreset(cfg spec.CheckXCCLConfig, plan xcclTarg
 	for key, value := range cfg.Environment {
 		if key == "BCCL_UNIX_SOCKET_PATH" || key == "BCCL_ERROR_FILE" {
 			continue
-		}
-		if !p900 && !multiHost {
-			if _, multiHostOnly := multiHostDefaults[key]; multiHostOnly {
-				continue
-			}
-			if key == "BKCL_USE_XDR_COPY" {
-				continue
-			}
 		}
 		env[key] = value
 	}

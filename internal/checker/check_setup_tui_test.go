@@ -26,7 +26,7 @@ func TestCheckWizardExposesOperationalBandwidthAndXCCLParameters(t *testing.T) {
 	}
 	for _, key := range []string{
 		"bw_run_mode", "bw_duration", "bw_size", "bw_qps", "bw_gid", "bw_parallel", "bw_port", "bw_memory", "bw_threshold",
-		"xccl_layout", "xccl_xpu_ordering", "xccl_ranks", "xccl_test", "xccl_min", "xccl_max", "xccl_step", "xccl_warmup", "xccl_iters", "xccl_dtype", "xccl_timeout", "xccl_xdr", "xccl_validate_topology", "xccl_supernode", "xccl_socket", "xccl_evaluation", "xccl_machine",
+		"xccl_layout", "xccl_xpu_ordering", "xccl_ranks", "xccl_test", "xccl_min", "xccl_max", "xccl_step", "xccl_warmup", "xccl_iters", "xccl_dtype", "xccl_timeout", "xccl_validate_topology", "xccl_pcie_switch", "xccl_socket", "xccl_evaluation", "xccl_machine",
 	} {
 		if !keys[key] {
 			t.Fatalf("parameter page is missing %q", key)

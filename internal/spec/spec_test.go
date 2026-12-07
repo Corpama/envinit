@@ -223,8 +223,8 @@ func TestApplyDefaultsSetsXCCLRuntimeDefaults(t *testing.T) {
 	if b.Check.XCCL.Layout != "full_ring" || b.Check.XCCL.XPUOrdering != "auto" || b.Check.XCCL.MachineClass != "" || b.Check.XCCL.Ranks != 0 || b.Check.XCCL.SplitStep != 8 || b.Check.XCCL.EvaluationMode != "auto" {
 		t.Fatalf("unexpected XCCL multi-host defaults: %#v", b.Check.XCCL)
 	}
-	if b.Check.XCCL.EnableXDR == nil || !*b.Check.XCCL.EnableXDR {
-		t.Fatalf("XCCL XDR should default to enabled: %#v", b.Check.XCCL.EnableXDR)
+	if b.Check.XCCL.P800PCIeSwitch {
+		t.Fatalf("XCCL P800 PCIe switch must default to false: %#v", b.Check.XCCL)
 	}
 	if !b.Check.XCCL.TopologyValidationEnabled() {
 		t.Fatal("XCCL cross-host topology validation should default to enabled")

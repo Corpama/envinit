@@ -159,13 +159,11 @@ func pairedEightNICXPUTopology() xpuTopology {
 }
 
 func TestXCCLRankScriptExportsRuntimeAndTopologyEnvironment(t *testing.T) {
-	enableXDR := true
 	cfg := spec.CheckXCCLConfig{
-		XPUHome:   "/usr/local/xpu",
-		Test:      "all_reduce",
-		Timeout:   120,
-		EnableXDR: &enableXDR,
-		Supernode: true,
+		XPUHome:        "/usr/local/xpu",
+		Test:           "all_reduce",
+		Timeout:        120,
+		P800PCIeSwitch: true,
 		Environment: map[string]string{
 			"BKCL_DEBUG": "1",
 		},
@@ -827,7 +825,6 @@ func TestValidateXCCLConfigRejectsManagedEnvironmentOverride(t *testing.T) {
 	if err := os.WriteFile(xcclArchive, []byte("test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	enableXDR := true
 	err := validateXCCLConfig(spec.CheckXCCLConfig{
 		MPICHArchive: mpichArchive,
 		XCCLArchive:  xcclArchive,
@@ -841,7 +838,6 @@ func TestValidateXCCLConfigRejectsManagedEnvironmentOverride(t *testing.T) {
 		Timeout:      120,
 		DataType:     "float",
 		MachineClass: "vc",
-		EnableXDR:    &enableXDR,
 		Environment:  map[string]string{"BKCL_RDMA_NICS": "wrong0"},
 	})
 	if err == nil || !strings.Contains(err.Error(), "managed by envinit") {
@@ -863,14 +859,14 @@ func TestValidateXCCLConfigAllowsTunableBKCLOverrides(t *testing.T) {
 		WorkRoot: "/tmp/envinit-xccl-check", XPUHome: "/usr/local/xpu",
 		Test: "all_reduce", MinBytes: "1m", MaxBytes: "2g", StepFactor: 2,
 		Iterations: 20, Timeout: 120, DataType: "fp16",
-		Environment: map[string]string{"BKCL_DEBUG": "1", "BKCL_FLAT_RING": "0", "BCCL_ERROR_FILE": "/tmp/bccl.%h.%p.log"},
+		Environment: map[string]string{"BKCL_DEBUG": "1", "BKCL_FLAT_RING": "0", "BKCL_TIMEOUT": "300"},
 	}
 	if err := validateXCCLConfig(cfg); err != nil {
 		t.Fatalf("tunable BKCL environment override should validate: %v", err)
 	}
 	plan := xcclTargetPlan{RDMANICOrder: []string{"eth1"}}
 	env := xcclManagedRankEnvironment(cfg, plan, "/tmp/envinit-xccl-check/run", true)
-	if env["BKCL_DEBUG"] != "1" || env["BKCL_FLAT_RING"] != "0" {
+	if env["BKCL_DEBUG"] != "1" || env["BKCL_FLAT_RING"] != "0" || env["BKCL_TIMEOUT"] != "300" {
 		t.Fatalf("environment overrides were not applied last: %#v", env)
 	}
 	if env["BCCL_ERROR_FILE"] != "/tmp/envinit-xccl-check/run/logs/bccl-err.%h.%p.log" {
@@ -879,35 +875,44 @@ func TestValidateXCCLConfigAllowsTunableBKCLOverrides(t *testing.T) {
 	if env["BCCL_UNIX_SOCKET_PATH"] != "/tmp/envinit-xccl-check/run/bccl-sockets" {
 		t.Fatalf("BCCL_UNIX_SOCKET_PATH should stay inside the run directory: %#v", env)
 	}
+	// The runtime paths are resolved per run, so a bundle cannot pin them.
+	cfg.Environment["BCCL_ERROR_FILE"] = "/tmp/bccl.%h.%p.log"
+	if err := validateXCCLConfig(cfg); err == nil || !strings.Contains(err.Error(), "managed by envinit") {
+		t.Fatalf("BCCL_ERROR_FILE must stay managed by envinit: %v", err)
+	}
 }
 
 func TestSingleHostEnvironmentDoesNotInheritMultiHostScriptVariables(t *testing.T) {
 	cfg := spec.CheckXCCLConfig{
 		Timeout: 120,
 		Environment: map[string]string{
-			"BKCL_FLAT_RING": "0",
-			"BKCL_DEBUG":     "1",
-			"CUSTOM_FLAG":    "single-ok",
+			"CUSTOM_FLAG": "single-ok",
 		},
 	}
 	env := xcclManagedRankEnvironment(cfg, xcclTargetPlan{RDMANICOrder: []string{"eth1"}}, "/tmp/envinit-xccl-check/run", false)
-	for _, key := range []string{"BKCL_FLAT_RING", "BKCL_DEBUG"} {
+	// A single-host run does not inject the multi-host defaults, and it does
+	// not need the cross-host RDMA verbs or XDR paths.
+	for _, key := range []string{"BKCL_FLAT_RING", "BKCL_DEBUG", "BKCL_RDMA_VERBS", "BKCL_ENABLE_XDR", "BKCL_USE_XDR_COPY"} {
 		if _, ok := env[key]; ok {
-			t.Fatalf("single-host environment unexpectedly contains multi-host variable %s: %#v", key, env)
+			t.Fatalf("single-host environment unexpectedly contains %s: %#v", key, env)
 		}
 	}
 	if env["CUSTOM_FLAG"] != "single-ok" {
 		t.Fatalf("single-host custom environment was lost: %#v", env)
 	}
+	// What the bundle writes is exported as written, on any scope.
+	cfg.Environment["BKCL_FLAT_RING"] = "0"
+	env = xcclManagedRankEnvironment(cfg, xcclTargetPlan{RDMANICOrder: []string{"eth1"}}, "/tmp/envinit-xccl-check/run", false)
+	if env["BKCL_FLAT_RING"] != "0" {
+		t.Fatalf("single-host environment must export what the bundle writes: %#v", env)
+	}
 }
 
 func TestGeneratedXCCLShellIsPortableSyntax(t *testing.T) {
-	enableXDR := true
 	cfg := spec.CheckXCCLConfig{
 		XPUHome:     "/usr/local/xpu",
 		Test:        "all_reduce",
 		Timeout:     120,
-		EnableXDR:   &enableXDR,
 		StepFactor:  2,
 		Iterations:  20,
 		DataType:    "float",

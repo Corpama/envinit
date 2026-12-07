@@ -364,7 +364,6 @@ func (m checkWizardModel) parameterRows() []wizardParamRow {
 			cfg := m.bundle.Check.XCCL
 			useSwitch, useSwitchPinned := xcclP900EnvironmentValue(cfg, "BKCL_USE_SWITCH")
 			timeout, timeoutPinned := xcclP900EnvironmentValue(cfg, "BKCL_TIMEOUT")
-			xdr, xdrPinned := xcclP900EnvironmentValue(cfg, "BKCL_ENABLE_XDR")
 			useSwitchRow := wizardParamRow{"xccl_use_switch", "XCCL / use switch (-=0,1,2,3)", valueOrDefault(cfg.UseSwitch, "0,1,2,3"), false, false, false}
 			if useSwitchPinned {
 				useSwitchRow = wizardParamRow{"xccl_use_switch", "XCCL / use switch (bundle environment)", useSwitch, false, false, true}
@@ -372,10 +371,6 @@ func (m checkWizardModel) parameterRows() []wizardParamRow {
 			timeoutRow := wizardParamRow{"xccl_timeout", "XCCL / timeout seconds", strconv.Itoa(cfg.Timeout), false, false, false}
 			if timeoutPinned {
 				timeoutRow = wizardParamRow{"xccl_timeout", "XCCL / timeout seconds (bundle environment)", timeout, false, false, true}
-			}
-			xdrRow := wizardParamRow{"xccl_xdr", "XCCL / XDR", boolLabel(boolPointerValue(cfg.EnableXDR)), true, false, false}
-			if xdrPinned {
-				xdrRow = wizardParamRow{"xccl_xdr", "XCCL / XDR (bundle environment)", boolLabel(xdr == "1"), false, false, true}
 			}
 			rows = append(rows,
 				wizardParamRow{"xccl_operators", "XCCL / operators (all or list)", valueOrDefault(cfg.Operators, "all_to_all"), false, false, false},
@@ -388,8 +383,6 @@ func (m checkWizardModel) parameterRows() []wizardParamRow {
 				wizardParamRow{"xccl_iters", "XCCL / iterations", strconv.Itoa(cfg.Iterations), false, false, false},
 				wizardParamRow{"xccl_dtype", "XCCL / data type (-=omit -d)", valueOrDash(cfg.DataType), false, false, false},
 				timeoutRow,
-				xdrRow,
-				wizardParamRow{"xccl_supernode", "XCCL / supernode profile (P900 requires true)", boolLabel(cfg.Supernode), false, false, true},
 				wizardParamRow{"xccl_socket", "XCCL / BKCL socket interface (-=mgmt)", valueOrDash(cfg.SocketInterface), false, false, false},
 				wizardParamRow{"xccl_mpi_interface", "XCCL / MPI interface (-=mgmt)", valueOrDash(cfg.MPIInterface), false, false, false})
 			if multiHost {
@@ -424,8 +417,7 @@ func (m checkWizardModel) parameterRows() []wizardParamRow {
 			wizardParamRow{"xccl_iters", "XCCL / iterations", strconv.Itoa(m.bundle.Check.XCCL.Iterations), false, false, false},
 			wizardParamRow{"xccl_dtype", "XCCL / data type", m.bundle.Check.XCCL.DataType, false, false, false},
 			wizardParamRow{"xccl_timeout", "XCCL / timeout seconds", strconv.Itoa(m.bundle.Check.XCCL.Timeout), false, false, false},
-			wizardParamRow{"xccl_xdr", "XCCL / XDR", boolLabel(boolPointerValue(m.bundle.Check.XCCL.EnableXDR)), true, false, false},
-			wizardParamRow{"xccl_supernode", "XCCL / supernode profile", boolLabel(m.bundle.Check.XCCL.Supernode), true, false, false},
+			wizardParamRow{"xccl_pcie_switch", "XCCL / P800 PCIe switch machine", boolLabel(m.bundle.Check.XCCL.P800PCIeSwitch), true, false, false},
 			wizardParamRow{"xccl_socket", "XCCL / BKCL socket interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.SocketInterface), false, false, false},
 			wizardParamRow{"xccl_mpi_interface", "XCCL / MPI interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.MPIInterface), false, false, false})
 		if multiHost {
@@ -547,7 +539,12 @@ func (m checkWizardModel) renderReview(width int) string {
 		if multiHost {
 			scope = "multi_host"
 		}
-		fmt.Fprintf(&b, "[x] XCCL       scope=%s layout=%s ordering=%s ranks=%s collective=%s range=%s..%s iterations=%d dtype=%s evaluation=%s XDR=%v", scope, normalizedXCCLLayout(xcclConfig.Layout), xcclXPUOrderingLabel(xcclConfig), ranks, xcclConfig.Test, xcclConfig.MinBytes, xcclConfig.MaxBytes, xcclConfig.Iterations, xcclConfig.DataType, xcclEvaluationReview(xcclConfig), boolPointerValue(xcclConfig.EnableXDR))
+		fmt.Fprintf(&b, "[x] XCCL       scope=%s layout=%s ordering=%s ranks=%s collective=%s range=%s..%s iterations=%d dtype=%s evaluation=%s", scope, normalizedXCCLLayout(xcclConfig.Layout), xcclXPUOrderingLabel(xcclConfig), ranks, xcclConfig.Test, xcclConfig.MinBytes, xcclConfig.MaxBytes, xcclConfig.Iterations, xcclConfig.DataType, xcclEvaluationReview(xcclConfig))
+		if m.bundle.IsP900() {
+			fmt.Fprintf(&b, " pcie-switch=n/a")
+		} else {
+			fmt.Fprintf(&b, " pcie-switch=%v", xcclConfig.P800PCIeSwitch)
+		}
 		if multiHost {
 			fmt.Fprintf(&b, " topology-validation=%v", xcclConfig.TopologyValidationEnabled())
 		}
@@ -613,14 +610,11 @@ func (m *checkWizardModel) toggleCurrent() {
 			m.rdmaCM = !m.rdmaCM
 		case "bw_parallel":
 			m.bundle.Check.Bandwidth.Parallel = !m.bundle.Check.Bandwidth.Parallel
-		case "xccl_xdr":
-			value := !boolPointerValue(m.bundle.Check.XCCL.EnableXDR)
-			m.bundle.Check.XCCL.EnableXDR = &value
 		case "xccl_validate_topology":
 			value := !m.bundle.Check.XCCL.TopologyValidationEnabled()
 			m.bundle.Check.XCCL.ValidateTopology = &value
-		case "xccl_supernode":
-			m.bundle.Check.XCCL.Supernode = !m.bundle.Check.XCCL.Supernode
+		case "xccl_pcie_switch":
+			m.bundle.Check.XCCL.P800PCIeSwitch = !m.bundle.Check.XCCL.P800PCIeSwitch
 		}
 	}
 }

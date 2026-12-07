@@ -33,9 +33,8 @@ const p800GoldenXCCL = `{
   "split_step": 8,
   "split_operation": 0,
   "evaluation_mode": "auto",
-  "enable_xdr": true,
   "validate_topology": true,
-  "supernode": false,
+  "p800_pcie_switch": false,
   "socket_interface": "",
   "mpi_interface": "",
   "min_bus_bandwidth_gbs": 0,
@@ -142,9 +141,6 @@ func TestP900BundlesAreSelfContained(t *testing.T) {
 			if xccl["xccl_archive"] != "data/misc/xccl_Linux_x86_64_3.2.11.1.tar.gz" {
 				t.Fatalf("unexpected XCCL archive: %v", xccl["xccl_archive"])
 			}
-			if xccl["supernode"] != true {
-				t.Fatalf("P900 bundle must set supernode=true, got %v", xccl["supernode"])
-			}
 			if xccl["evaluation_mode"] != "disabled" {
 				t.Fatalf("P900 bundle must set evaluation_mode=disabled, got %v", xccl["evaluation_mode"])
 			}
@@ -158,22 +154,21 @@ func TestP900BundlesAreSelfContained(t *testing.T) {
 				t.Fatalf("P900 bundle must default operators to all_to_all, got %v", xccl["operators"])
 			}
 			// P800-only keys must not survive into a P900 bundle.
-			for _, key := range []string{"test", "layout", "machine_class", "split_step", "split_operation"} {
+			for _, key := range []string{"test", "layout", "machine_class", "split_step", "split_operation", "p800_pcie_switch"} {
 				if _, ok := xccl[key]; ok {
 					t.Fatalf("P900 bundle must not contain P800-only key check.xccl.%s", key)
 				}
 			}
 			environment, _ := xccl["environment"].(map[string]any)
+			// BKCL_RDMA_VERBS, BKCL_ENABLE_XDR and BKCL_USE_XDR_COPY are decided
+			// by the execution scope, so they are not written here.
 			assertJSONEqual(t, environment, map[string]any{
 				"BKCL_SWITCH_TOPO":    "1",
-				"BKCL_RDMA_VERBS":     "1",
 				"BKCL_TREE_THRESHOLD": "0",
 				"BKCL_MNXLINK":        "1",
 				"BKCL_SWITCH_ONLY":    "1",
 				"BKCL_USE_SWITCH":     "0,1,2,3",
 				"BKCL_TIMEOUT":        "600",
-				"BKCL_ENABLE_XDR":     "1",
-				"BKCL_USE_XDR_COPY":   "1",
 			})
 			if _, ok := xccl["use_switch"]; ok {
 				t.Fatal("P900 bundle pins BKCL_USE_SWITCH in environment, so check.xccl.use_switch would be a second source")

@@ -128,22 +128,17 @@
       "xpu_ordering": "auto",
       "ranks": 0,
       "evaluation_mode": "disabled",
-      "enable_xdr": true,
       "validate_topology": true,
-      "supernode": true,
       "socket_interface": "",
       "mpi_interface": "",
       "min_bus_bandwidth_gbs": 0,
       "environment": {
         "BKCL_SWITCH_TOPO": "1",
-        "BKCL_RDMA_VERBS": "1",
         "BKCL_TREE_THRESHOLD": "0",
         "BKCL_MNXLINK": "1",
         "BKCL_SWITCH_ONLY": "1",
         "BKCL_USE_SWITCH": "0,1,2,3",
-        "BKCL_TIMEOUT": "600",
-        "BKCL_ENABLE_XDR": "1",
-        "BKCL_USE_XDR_COPY": "1"
+        "BKCL_TIMEOUT": "600"
       }
     }
   },
