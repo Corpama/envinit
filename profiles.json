@@ -4,31 +4,41 @@
       "id": "ubuntu22.04-x86_64",
       "model": "P800",
       "name": "Ubuntu 22.04 x86_64",
-      "templates": ["examples/bundle.ubuntu22.sample.json"]
+      "templates": [
+        "examples/bundle.ubuntu22.sample.json"
+      ]
     },
     {
       "id": "kylin10sp3-x86_64",
       "model": "P800",
       "name": "Kylin V10 SP3 x86_64",
-      "templates": ["examples/bundle.kylin10sp3.sample.json"]
+      "templates": [
+        "examples/bundle.kylin10sp3.sample.json"
+      ]
     },
     {
       "id": "ubuntu22.04-x86_64-p900",
       "model": "P900",
       "name": "Ubuntu 22.04 x86_64",
-      "templates": ["examples/bundle.ubuntu22.p900.json"]
+      "templates": [
+        "examples/bundle.ubuntu22.p900.json"
+      ]
     },
     {
       "id": "kylin10sp3-x86_64-p900",
       "model": "P900",
       "name": "Kylin V10 SP3 x86_64",
-      "templates": ["examples/bundle.kylin10sp3.p900.json"]
+      "templates": [
+        "examples/bundle.kylin10sp3.p900.json"
+      ]
     },
     {
       "id": "kylin11-x86_64-p900",
       "model": "P900",
       "name": "Kylin V11 2503 x86_64",
-      "templates": ["examples/bundle.kylin10sp3.p900.json", "examples/bundle.kylin11.p900.overrides.json"]
+      "templates": [
+        "examples/bundle.kylin11.p900.json"
+      ]
     }
   ]
 }

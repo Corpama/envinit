@@ -115,14 +115,17 @@ func TestP900BundlesAreSelfContained(t *testing.T) {
 			continue
 		}
 		t.Run(profile.ID, func(t *testing.T) {
-			merged := map[string]any{}
-			for _, template := range profile.Templates {
-				raw := readExampleBundleJSON(t, filepath.Join("../..", template))
-				if !strings.Contains(template, "p900") {
-					t.Fatalf("P900 profile %s must not merge a P800 template: %s", profile.ID, template)
-				}
-				mergeJSON(merged, raw)
+			// Every P900 profile ships one complete template. Overlay files hid
+			// the real bundle contents and let a kylin10sp3 edit leak into
+			// another platform, so they are no longer allowed.
+			if len(profile.Templates) != 1 {
+				t.Fatalf("P900 profile %s must use exactly one complete template, got %v", profile.ID, profile.Templates)
 			}
+			template := profile.Templates[0]
+			if !strings.Contains(template, "p900") {
+				t.Fatalf("P900 profile %s must not merge a P800 template: %s", profile.ID, template)
+			}
+			merged := readExampleBundleJSON(t, filepath.Join("../..", template))
 			assertJSONEqual(t, merged["xre"], map[string]any{"card_model": "P900"})
 			artifacts, _ := merged["artifacts"].(map[string]any)
 			for key, want := range map[string]string{
@@ -132,6 +135,16 @@ func TestP900BundlesAreSelfContained(t *testing.T) {
 				if artifacts[key] != want {
 					t.Fatalf("artifacts.%s = %v, want %q", key, artifacts[key], want)
 				}
+			}
+			// Kylin V11 installs DOCA from its own offline repository instead of
+			// the MLNX_OFED tarball the other platforms use.
+			ofed, _ := artifacts["ofed_archive"].(string)
+			if profile.ID == "kylin11-x86_64-p900" {
+				if ofed != "data/hca/mellanox/doca-host-3.6.0-070000_26.10_kylin11.x86_64.rpm" {
+					t.Fatalf("Kylin V11 artifacts.ofed_archive = %v, want the DOCA offline package", artifacts["ofed_archive"])
+				}
+			} else if !strings.HasPrefix(ofed, "data/hca/mellanox/MLNX_OFED_LINUX-") {
+				t.Fatalf("artifacts.ofed_archive = %v, want an MLNX_OFED archive", artifacts["ofed_archive"])
 			}
 			check, _ := merged["check"].(map[string]any)
 			xccl, ok := check["xccl"].(map[string]any)
@@ -197,6 +210,9 @@ func TestProfileTemplatesSeparateCardModels(t *testing.T) {
 		if _, err := os.Stat("../../examples/bundle.p900.defaults.json"); err == nil {
 			t.Fatal("examples/bundle.p900.defaults.json must be removed; P900 templates are self-contained")
 		}
+		if _, err := os.Stat("../../examples/bundle.kylin11.p900.overrides.json"); err == nil {
+			t.Fatal("examples/bundle.kylin11.p900.overrides.json must be removed; Kylin V11 ships a complete template")
+		}
 	}
 }
 
@@ -219,20 +235,6 @@ func readProfilesJSON(t *testing.T) []profileDefinition {
 		t.Fatalf("parse profiles.json: %v", err)
 	}
 	return raw.Profiles
-}
-
-// mergeJSON mirrors the jq `reduce .[] as $t ({}; . * $t)` merge used by the
-// release script, so the test sees the same assembled bundle.
-func mergeJSON(dst, src map[string]any) {
-	for key, value := range src {
-		if nested, ok := value.(map[string]any); ok {
-			if existing, ok := dst[key].(map[string]any); ok {
-				mergeJSON(existing, nested)
-				continue
-			}
-		}
-		dst[key] = value
-	}
 }
 
 func assertJSONEqual(t *testing.T, got, want any) {

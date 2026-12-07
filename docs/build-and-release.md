@@ -202,7 +202,7 @@ V11 的 NetworkManager 提供 `ifcfg-rh` 插件；系统 RDMA 栈包含 `mlx5_co
 
 XRE、XCCL、固件沿用 P900 版本。已有 MPICH 5.0.1 是 V10 用户态构建，保留原文件名；V11 发布前在目标系统验证双 rank 启动及 XCCL 动态依赖，再验证 XDR、PeerDirect 和双机通信。容器 RPM 及 `single_rpm/` 下的 RDMA 配置包也需要分别验证容器识卡与启动脚本行为。
 
-V11 专用物料 `hca/mellanox/doca-host-3.6.0-070000_26.10_kylin11.x86_64.rpm` 是离线仓库。其 `doca-ofed` profile 在 [NVIDIA DOCA 3.6.0 支持矩阵](https://networking-docs.nvidia.com/doca/archive/3-6-0/general-support) 中覆盖上述内核。显式将 `kylin11-x86_64-p900` 加入 `RELEASE_PROFILES` 时，发布脚本在麒麟模板和 P900 默认值之上合并 `examples/bundle.kylin11.p900.overrides.json`，只替换 `artifacts.ofed_archive`。目标机先运行 `software` 准备系统仓库，再运行 `ofed` 安装仓库包和 `doca-ofed`；切换驱动后的实机验收仍需单独进行。
+V11 专用物料 `hca/mellanox/doca-host-3.6.0-070000_26.10_kylin11.x86_64.rpm` 是离线仓库。其 `doca-ofed` profile 在 [NVIDIA DOCA 3.6.0 支持矩阵](https://networking-docs.nvidia.com/doca/archive/3-6-0/general-support) 中覆盖上述内核。`kylin11-x86_64-p900` 使用完整模板 `examples/bundle.kylin11.p900.json`（内容与 Kylin V10 P900 模板一致，只把 `artifacts.ofed_archive` 换成该 DOCA 包），不再叠加 overrides 文件。目标机先运行 `software` 准备系统仓库，再运行 `ofed` 安装仓库包和 `doca-ofed`；切换驱动后的实机验收仍需单独进行。
 
 ## 6. 推荐流程：tag 触发 GitHub Actions
 

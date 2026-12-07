@@ -2139,7 +2139,7 @@ P900 模板示例（`examples/bundle.ubuntu22.p900.json`、`examples/bundle.kyli
 - `ipmitool` 不可用、执行失败或取不到 `Product Name` 时**直接失败**，并原样打印 stderr，不按 XL256 兜底。
 - 各机器位宽不一致时逐台打印 WARN，需要人工确认：交互终端会提示 `Continue with mixed switch widths? [y/N]`；非交互环境必须显式加 `--yes`，否则失败退出。
 
-发布侧结构：P800 profile 继续使用 `examples/bundle.ubuntu22.sample.json` 与 `examples/bundle.kylin10sp3.sample.json`；P900 profile 使用**完整自包含**的 `examples/bundle.*.p900.json`，Kylin V11 再叠加只改 `ofed_archive` 的 `examples/bundle.kylin11.p900.overrides.json`。P900 模板必须写全 `xre`、机型相关 `artifacts` 和整个 `check.xccl`（含 `environment`），不要再与 P800 sample 合并，避免递归合并残留 P800 参数；代价是平台参数在 P800 sample 与 P900 模板中各存一份，改平台参数需要改两处。
+发布侧结构：P800 profile 继续使用 `examples/bundle.ubuntu22.sample.json` 与 `examples/bundle.kylin10sp3.sample.json`；P900 profile **每个都使用一个完整自包含的模板**——`examples/bundle.ubuntu22.p900.json`、`examples/bundle.kylin10sp3.p900.json`、`examples/bundle.kylin11.p900.json`（Kylin V11 只把 `artifacts.ofed_archive` 换成 DOCA 离线包，其余与 Kylin V10 P900 模板一致）。不再使用 overrides 叠加文件：叠加文件在仓库里看不出该平台真实内容，改 Kylin V10 模板还会连带影响 V11。P900 模板必须写全 `xre`、机型相关 `artifacts` 和整个 `check.xccl`（含 `environment`），不要再与 P800 sample 合并，避免递归合并残留 P800 参数；代价是平台参数在各模板中各存一份，改平台参数需要逐个模板改。
 
 setup 向导在 P900 下隐藏 P800 专用行（layout / split step / split operation / machine class / ranks / evaluation / collective / PCIe switch），改为 `operators`、`ranks_list`；`use_switch` / `timeout` 在 `environment` 已写时显示为只读并直接显示 bundle 里的值。
 
