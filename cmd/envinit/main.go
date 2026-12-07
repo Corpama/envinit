@@ -134,6 +134,7 @@ type checkOptions struct {
 	rdmaPingTimeout int
 	dryRun          bool
 	noTUI           bool
+	assumeYes       bool
 }
 
 func newCheckFlagSet() (*flag.FlagSet, *checkOptions) {
@@ -153,6 +154,7 @@ func newCheckFlagSet() (*flag.FlagSet, *checkOptions) {
 	fs.IntVar(&opts.rdmaPingTimeout, "rdma-ping-timeout", 0, "Override RDMA ping timeout in seconds; 0 keeps the bundle value")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview check commands without running traffic; XDR mmap performs read-only IB/topology discovery")
 	fs.BoolVar(&opts.noTUI, "no-tui", false, "Disable the interactive check TUI and print plain text results")
+	fs.BoolVar(&opts.assumeYes, "yes", false, "Accept prompts that would otherwise need an operator, such as the P900 mixed switch-width confirmation")
 	fs.SetOutput(os.Stderr)
 	return fs, opts
 }
@@ -223,6 +225,7 @@ func runCheck(args []string) error {
 		BandwidthModes: bandwidthModes,
 		DryRun:         opts.dryRun,
 		LiveOutput:     stdoutIsTerminal() && !opts.noTUI,
+		AssumeYes:      opts.assumeYes,
 		Output:         os.Stdout,
 	})
 }

@@ -220,6 +220,16 @@ func (w *reportLogWriter) flush() {
 	w.pending = ""
 }
 
+// artifactDir returns a directory inside the report staging area for raw
+// artifacts that must be archived with the report, such as per-case XCCL logs.
+func (r *checkReport) artifactDir(name string) (string, error) {
+	dir := filepath.Join(r.dir, name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 func (r *checkReport) close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -503,6 +513,9 @@ func (r *checkReport) export(path string) error {
 			return err
 		}
 	}
+	if err := r.zipArtifacts(archive); err != nil {
+		return err
+	}
 	if err := archive.Close(); err != nil {
 		return err
 	}
@@ -520,6 +533,37 @@ func zipReportBytes(archive *zip.Writer, name string, data []byte) error {
 	}
 	_, err = entry.Write(data)
 	return err
+}
+
+// zipArtifacts archives raw artifacts staged by sub-checks, for example the
+// per-case XCCL logs. They are kept unchanged, like the stage logs.
+func (r *checkReport) zipArtifacts(archive *zip.Writer) error {
+	base := filepath.Join(r.dir, "xccl-cases")
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		raw, err := os.ReadFile(filepath.Join(base, name))
+		if err != nil {
+			return err
+		}
+		if err := zipReportBytes(archive, "logs/xccl-cases/"+name, raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func formatCheckReport(doc checkReportDocument) string {

@@ -1584,6 +1584,7 @@ Review 左侧是当前机器的 `mgmt`、`rdma1..rdmaN` 槽位，右侧是管理
 | `--check-stage <list>` | `all` | `bandwidth`、`rdma-ping`、`xccl` 或组合；分隔符统一为逗号、分号、竖线或空白，留空报错；`--checks` 是弃用别名 |
 | `--dry-run` | `false` | 不启动测试流量；不同子检查的只读发现边界见下文 |
 | `--no-tui` | `false` | 即使 stdout 是交互终端也禁用 check TUI，改用普通文本结果；适合脚本和伪终端 |
+| `--yes` | `false` | 接受原本需要人工确认的提示；当前只用于 P900 参测机器交换机位宽不一致时继续执行（见 8.6.7） |
 | `--bandwidth-qps <n>` | bundle 值 | 覆盖 `check.bandwidth.bandwidth_qps`，必须非负 |
 | `--emu-kv-transfer` | `false` | 把 bandwidth message size 设置为 8 MiB |
 | `--bandwidth-mmap xdr` | 关闭 | 启用 `/dev/xdrdrv` mmap，并按真实 XPU/NIC 拓扑生成 offset |
@@ -1961,6 +1962,8 @@ bundle 配置示例：
 | `min_bus_bandwidth_gbs` | `0` | 仅 `evaluation_mode=manual` 使用的倒数第二档 in-place `busbw` 绝对下限 |
 | `environment` | profile 默认表 | 调整当前 XCCL 测试的 BKCL/BCCL 可调环境变量；profile 模板显式列出多机脚本默认值。PATH、XPU 可见卡、RDMA NIC 顺序、socket interface 等按节点动态生成的变量不能覆盖 |
 
+上表是 **P800 预置**（`xre.card_model=P800`）。`xre.card_model=P900` 时改用 8.6.7 的 P900 预置：`test`、`ranks`、`layout`、`split_step`、`split_operation`、`machine_class`、`evaluation_mode` 不再生效，改用 `operators`、`ranks_list`、`use_switch`；`xre.card_model` 缺失或取值不支持时 XCCL 子检查直接报错，不猜机型。
+
 Ubuntu 和 Kylin 必须使用各自 profile 中的 MPICH 包，不能混用。XCCL 原包可以共用。工具使用统一入口 `systest/xccl_perf`，固定传入 `-x 1`，即每个 MPI rank 使用一张 XPU。`ranks=0` 时 `-np` 等于所有参测机器实际发现的 XPU 数量之和；人工指定时会显示 `source=manual`，并均匀裁剪每台机器的可见 XPU/hostfile slot。`full_ring` 执行大环全卡命令；`same_index` 额外追加 `--split_mode --split_step 8 --split_op 0`。`all_reduce` 自动判定统一取倒数第二个消息档位的 in-place `busbw`：VC 大环按 `busbw/100 > 60%`，VD 大环按 `busbw/150 > 60%`，同号卡按 `busbw/200 > 90%`；其他 collective 没有交付基准时必须人工给阈值或关闭判定。大环自动判定会逐台记录 VC/VD 识别结果，任意一台为 VC 时整组降级使用 VC 基准。默认的跨主机校验比较语义拓扑，不要求各主机使用相同的 Linux 网卡名或 `BKCL_SOCKET_IFNAME`；如需强制试跑，可关闭 `validate_topology`，但本机映射、运行物料及参数校验仍保留。
 
 以两台 8 卡机器、自动 rank、默认大环参数为例，最终核心命令等价于：
@@ -2018,6 +2021,7 @@ Raw Logs 中的拓扑摘要会分别显示 `unique_rdma_nics(N)`（实际使用�
 | 多机大环环境 | 自动设置 `BKCL_USE_AR=1`、ring/flat-ring、XLink、RDMA/XDR copy、buffer、BCCL hang trace 等交付脚本变量；`BKCL_TREE_THRESHOLD=1` |
 | `XPU_VISIBLE_DEVICES`、`CUDA_VISIBLE_DEVICES` | 两者始终设置为相同值；`physical` 使用 `0,1,...`，`rail_aligned` 按每台机器相对基准节点的 rail 对齐结果生成物理 XPU 置换。昆仑芯运行时优先使用前者，后者用于兼容现有脚本和运行时 |
 | `BKCL_SWITCH_TOPO`、`BKCL_RDMA_VERBS` | `supernode=true` 时额外设置为 `1` |
+| `BKCL_SWITCH_10BIT`、`BKCL_USE_SWITCH`、`FI_SOCKETS_IFACE` | 仅 P900 预置：位宽逐机按 BMC FRU 判定，交换机子集来自 `use_switch`，`FI_SOCKETS_IFACE` 与 `BKCL_SOCKET_IFNAME` 同值（见 8.6.7） |
 | `BCCL_UNIX_SOCKET_PATH`、`BCCL_ERROR_FILE` | 固定写入本轮 `work_root/<run-id>/bccl-sockets` 和 `logs/bccl-err.%h.%p.log`；bundle 中的旧路径会被忽略，避免日志落到 `/var/bccl` 后无法收集 |
 | `environment` | 追加或覆盖可调的 BKCL/BCCL 项目变量；不能覆盖运行路径、XPU 可见卡、XPU/RDMA 映射等动态变量 |
 
@@ -2057,6 +2061,78 @@ EVAL  SIZE(B)    COUNT     TYPE   OP   MODE          TIME(us)  ALGBW(GB/s)  BUSB
 ```
 
 `systest/xccl_perf` 同时输出 out-of-place 和 in-place 两组数据；交互终端的 Results 页使用 `STATUS/EVAL/LAYOUT/MODE/SIZE/TYPE/OP/TIME/ALGBW/BUSBW`，并按 `OUT-OF-PLACE`、`IN-PLACE` 分组展示。收到性能行后在原位置填入 time、algbw 和 busbw；按 `Space` 可查看 layout、ranks 的 auto/manual 来源、topology、基准、利用率和门槛，按 `p` 可在表格与折线图间切换，按 `m` 切换 out-of-place/in-place，按 `Left/Right` 查看数据点。最终采用倒数第二个消息档位的 in-place 行并更新为 `PASS/FAIL/WARN`，用 `EVAL=*` 标出；只有一个消息档位时使用该唯一档位。默认 `1m -> 2g`、步进 2 时判定档位是 `1g`。VC/VD 大环及同号卡分别执行前述自动利用率标准，`manual` 执行绝对 busbw 下限，`disabled` 只记录。如果任一 XPU 只能使用非 PIX 网卡，带宽达标时最终显示 `WARN`；带宽未达标仍显示 `FAIL`。性能阶段会明确输出 `accuracy check: disabled (-c 0 performance mode)`，原始表格中的 `#wrong`/`Out of bounds` 不作为精度通过依据。
+
+#### 8.6.7 P900 预置（`xre.card_model=P900`）
+
+XCCL 子检查按 bundle 的 `xre.card_model` 选择预置：P800 使用 8.6.2 的参数，P900 使用本节参数。两套参数（用例、环境变量、判定）互相独立，P900 不继承 P800 的多机大环默认值。`xre.card_model` 缺失或不是 `P800`/`P900` 时直接报错。
+
+P900 专用字段：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `operators` | `all_to_all` | `all` 表示 7 个算子全跑；也可以写逗号分隔列表，可选 `all_gather`、`all_reduce`、`all_to_all`、`broadcast`、`reduce`、`reduce_scatter`、`sendrecv` |
+| `ranks_list` | 空 | 空表示按实际发现的卡数；可填卡数列表（如 `4,8,16`），超过实际卡数的档位跳过并打印 WARN |
+| `use_switch` | `0,1,2,3` | 使用的交换机子集，写入 `BKCL_USE_SWITCH` |
+
+P900 行为：
+
+- **用例矩阵**：`operators` × `ranks_list` × `data_type` 展开成多个用例，**每个用例一条独立 mpirun**，每条命令上限 10 分钟。
+- **失败不中断**：单条用例失败后继续跑完剩余用例；全部跑完输出用例汇总表（状态 / 算子 / 卡数 / 数据类型 / 大小 / 带宽 / 原因），任一用例失败则 XCCL 子检查 FAIL。
+- **每条用例独立日志**：mpirun 原始输出按用例写入报告压缩包内的 `logs/xccl-cases/case-<序号>-<算子>-np<卡数>.log`，远端 rank/BCCL 日志仍在 `work_root/<run-id>/logs/`。
+- **不做带宽判定**：强制 `evaluation_mode=disabled`，只记录结果，不套 P800 的 VC/VD 基准，也不做机器分类探测。
+- **`supernode` 必须为 `true`**：`false` 或缺失直接报错并给出改法，不静默忽略。
+- **被忽略的 P800 字段**：`layout`、`split_step`、`split_operation`、`machine_class`、`ranks`、`test` 在 P900 下忽略并打印 INFO。
+- **`data_type` 留空表示不传 `-d`**（与现场脚本一致）；填了才传，例如 `bf16`。
+- `enable_xdr`、`validate_topology`、`xpu_ordering`、`socket_interface`、`mpi_interface` 沿用现有逻辑。
+- P900 不注入 P800 的多机大环默认变量（`BKCL_USE_AR`、`BKCL_FLAT_RING`、`BKCL_XLINK_*`、`XPU_ZEBU_MODE` 等），环境变量以 P900 模板的 `check.xccl.environment` 为准；`BKCL_SWITCH_10BIT`、`BKCL_USE_SWITCH`、`FI_SOCKETS_IFACE` 由程序生成，bundle 不能覆盖。
+
+逐机交换机位宽识别（`BKCL_SWITCH_10BIT`）：
+
+- 在**每台参测机器**执行一次 `ipmitool fru print 0`，取 `Product Name`：
+  - `TC20H3C*`、`TCMAGINFR*`、`TCINSPUR*`、`TCZTE*` → `BKCL_SWITCH_10BIT=0`（XL32）
+  - 其余 → `BKCL_SWITCH_10BIT=1`（XL256）
+- `ipmitool` 不可用、执行失败或取不到 `Product Name` 时**直接失败**，并原样打印 stderr，不按 XL256 兜底。
+- 各机器位宽不一致时逐台打印 WARN，需要人工确认：交互终端会提示 `Continue with mixed switch widths? [y/N]`；非交互环境必须显式加 `--yes`，否则失败退出。
+
+P900 模板示例（`examples/bundle.ubuntu22.p900.json`、`examples/bundle.kylin10sp3.p900.json`）：
+
+```json
+"xccl": {
+  "enabled": true,
+  "mpich_archive": "data/misc/mpich-5.0.1-ubuntu22.04-x86_64.tar.gz",
+  "xccl_archive": "data/misc/xccl_Linux_x86_64_3.2.11.1.tar.gz",
+  "work_root": "/tmp/envinit-xccl-check",
+  "xpu_home": "/usr/local/xpu",
+  "operators": "all_to_all",
+  "ranks_list": "",
+  "use_switch": "0,1,2,3",
+  "min_bytes": "1m",
+  "max_bytes": "512m",
+  "step_factor": 2,
+  "warmup_iterations": 0,
+  "iterations": 20,
+  "data_type": "",
+  "timeout": 600,
+  "xpu_ordering": "auto",
+  "ranks": 0,
+  "evaluation_mode": "disabled",
+  "enable_xdr": true,
+  "validate_topology": true,
+  "supernode": true,
+  "socket_interface": "",
+  "mpi_interface": "",
+  "min_bus_bandwidth_gbs": 0,
+  "environment": {
+    "BKCL_TREE_THRESHOLD": "0",
+    "BKCL_MNXLINK": "1",
+    "BKCL_SWITCH_ONLY": "1"
+  }
+}
+```
+
+发布侧结构：P800 profile 继续使用 `examples/bundle.ubuntu22.sample.json` 与 `examples/bundle.kylin10sp3.sample.json`；P900 profile 使用**完整自包含**的 `examples/bundle.*.p900.json`，Kylin V11 再叠加只改 `ofed_archive` 的 `examples/bundle.kylin11.p900.overrides.json`。P900 模板必须写全 `xre`、机型相关 `artifacts` 和整个 `check.xccl`（含 `environment`），不要再与 P800 sample 合并，避免递归合并残留 P800 参数；代价是平台参数在 P800 sample 与 P900 模板中各存一份，改平台参数需要改两处。
+
+setup 向导在 P900 下隐藏 P800 专用行（layout / split step / split operation / machine class / ranks / evaluation / collective），改为 `operators`、`ranks_list`、`use_switch`，并把 `supernode` 显示为只读（必须为 `true`）。
 
 ### 8.7 汇总结果、计数器和退出状态
 

@@ -16,20 +16,19 @@
       "id": "ubuntu22.04-x86_64-p900",
       "model": "P900",
       "name": "Ubuntu 22.04 x86_64",
-      "templates": ["examples/bundle.ubuntu22.sample.json", "examples/bundle.p900.defaults.json"]
+      "templates": ["examples/bundle.ubuntu22.p900.json"]
     },
     {
       "id": "kylin10sp3-x86_64-p900",
       "model": "P900",
       "name": "Kylin V10 SP3 x86_64",
-      "templates": ["examples/bundle.kylin10sp3.sample.json", "examples/bundle.p900.defaults.json"]
+      "templates": ["examples/bundle.kylin10sp3.p900.json"]
     },
     {
       "id": "kylin11-x86_64-p900",
       "model": "P900",
       "name": "Kylin V11 2503 x86_64",
-      "test_only": true,
-      "templates": ["examples/bundle.kylin10sp3.sample.json", "examples/bundle.p900.defaults.json", "examples/bundle.kylin11.p900.overrides.json"]
+      "templates": ["examples/bundle.kylin10sp3.p900.json", "examples/bundle.kylin11.p900.overrides.json"]
     }
   ]
 }

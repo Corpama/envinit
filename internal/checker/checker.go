@@ -80,6 +80,7 @@ func Run(opts Options) (runErr error) {
 		return fmt.Errorf("prepare check report: %w", err)
 	}
 	defer report.close()
+	opts.report = report
 	// Registered before the TUI finish hook so it runs after it: the final logs
 	// have to be in the archive.
 	defer func() { persistCheckReport(consoleOutput, report, runErr) }()

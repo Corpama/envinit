@@ -25,7 +25,12 @@ const (
 
 func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGroups) (runErr error) {
 	cfg := opts.Bundle.Check.XCCL
-	if err := validateXCCLConfig(cfg); err != nil {
+	preset, err := xcclPresetForBundle(opts.Bundle)
+	if err != nil {
+		showXCCLTUIInitialFailure(opts, cfg, nil, targets, err)
+		return err
+	}
+	if err := validateXCCLConfigForPreset(cfg, preset); err != nil {
 		showXCCLTUIInitialFailure(opts, cfg, nil, targets, err)
 		return err
 	}
@@ -35,14 +40,31 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 		return err
 	}
 	multiHost := len(plans) > 1
-	cfg, err = resolveXCCLMachineClass(opts, cfg, targets, multiHost)
-	if err != nil {
-		showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
-		return err
-	}
-	if err := validateXCCLExecutionConfig(cfg, multiHost); err != nil {
-		showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
-		return err
+	if preset == xcclPresetP900 {
+		cfg = applyXCCLP900Preset(opts, cfg)
+		switchWidths, err := resolveP900Switch10Bit(opts, plans)
+		if err != nil {
+			showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
+			return err
+		}
+		if err := confirmP900SwitchWidth(opts, switchWidths); err != nil {
+			showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
+			return err
+		}
+		for idx := range plans {
+			plans[idx].Switch10Bit = switchWidths[plans[idx].Target.Name]
+			plans[idx].FISocketsIface = plans[idx].SocketInterface
+		}
+	} else {
+		cfg, err = resolveXCCLMachineClass(opts, cfg, targets, multiHost)
+		if err != nil {
+			showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
+			return err
+		}
+		if err := validateXCCLExecutionConfig(cfg, multiHost); err != nil {
+			showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
+			return err
+		}
 	}
 	cfg = effectiveXCCLConfig(cfg, multiHost)
 	opts.Bundle.Check.XCCL = cfg
@@ -73,32 +95,51 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 	for _, plan := range plans {
 		discoveredRanks += plan.XPUCount
 	}
-	totalRanks, rankSource, err := resolveXCCLRanks(cfg, discoveredRanks)
-	if err != nil {
-		showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
-		return err
+	basePlans := plans
+	var cases []xcclCase
+	if preset == xcclPresetP900 {
+		cases, err = xcclP900Cases(cfg)
+		if err != nil {
+			showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
+			return err
+		}
+		fmt.Fprintf(opts.Output, "INFO xccl p900 cases: %d discovered_xpus=%d\n", len(cases), discoveredRanks)
+	} else {
+		totalRanks, rankSource, err := resolveXCCLRanks(cfg, discoveredRanks)
+		if err != nil {
+			showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
+			return err
+		}
+		plans, err = limitXCCLPlansForRanks(cfg, plans, totalRanks)
+		if err != nil {
+			showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
+			return err
+		}
+		coordinator = plans[0].Target
+		fmt.Fprintf(opts.Output, "INFO xccl ranks: np=%d source=%s discovered_xpus=%d\n", totalRanks, rankSource, discoveredRanks)
+		cases = []xcclCase{{Operator: cfg.Test, Ranks: totalRanks, DataType: cfg.DataType}}
 	}
-	plans, err = limitXCCLPlansForRanks(cfg, plans, totalRanks)
-	if err != nil {
-		showXCCLTUIInitialFailure(opts, cfg, plans, targets, err)
-		return err
-	}
-	coordinator = plans[0].Target
-	fmt.Fprintf(opts.Output, "INFO xccl ranks: np=%d source=%s discovered_xpus=%d\n", totalRanks, rankSource, discoveredRanks)
 	printXCCLPlan(opts, plans)
-	printXCCLRankEnvironments(opts, cfg, plans, workDir, multiHost)
+	printXCCLRankEnvironmentsForPreset(opts, cfg, plans, workDir, multiHost, preset)
 
 	if opts.DryRun {
-		printXCCLDryRun(opts, plans, coordinator, workDir, marker, totalRanks, multiHost)
+		if preset == xcclPresetP900 {
+			printXCCLP900DryRun(opts, cfg, basePlans, cases, discoveredRanks, workDir, marker, multiHost)
+			return nil
+		}
+		printXCCLDryRun(opts, plans, coordinator, workDir, marker, cases[0].Ranks, multiHost)
 		return nil
 	}
-	live := newXCCLLiveTracker(opts.Output, opts.LiveOutput, cfg, plans, totalRanks)
-	if live != nil {
-		defer func() {
-			if runErr != nil {
-				live.Fail(runErr)
-			}
-		}()
+	var live *xcclLiveTracker
+	if preset != xcclPresetP900 {
+		live = newXCCLLiveTracker(opts.Output, opts.LiveOutput, cfg, plans, cases[0].Ranks)
+		if live != nil {
+			defer func() {
+				if runErr != nil {
+					live.Fail(runErr)
+				}
+			}()
+		}
 	}
 
 	// The staging directory holds the temporary private key, so it lives in a
@@ -160,7 +201,7 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 			return fmt.Errorf("prepare XCCL runtime on %s: %w", plan.Target.Name, err)
 		}
 		rankScript := filepath.Join(localTemp, fmt.Sprintf("rank-%d.sh", idx))
-		if err := os.WriteFile(rankScript, []byte(xcclRankScript(cfg, plan, workDir, multiHost)), 0o700); err != nil {
+		if err := os.WriteFile(rankScript, []byte(xcclRankScriptForPreset(cfg, plan, workDir, multiHost, preset)), 0o700); err != nil {
 			return fmt.Errorf("write XCCL rank script for %s: %w", plan.Target.Name, err)
 		}
 		copies := [][2]string{
@@ -218,9 +259,40 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 		}
 	}
 
-	mpirunArgs := xcclMPIRunArgs(cfg, workDir, totalRanks, multiHost)
+	if preset == xcclPresetP900 {
+		return runXCCLP900Cases(opts, cfg, basePlans, cases, discoveredRanks, workDir, marker, localTemp, multiHost)
+	}
+
+	rows, err := executeXCCLCase(opts, cfg, plans, cases[0], workDir, marker, multiHost, live, "")
+	if err != nil {
+		return fmt.Errorf("run XCCL %s on %d ranks: %w", cfg.Test, cases[0].Ranks, err)
+	}
+	if len(rows) == 0 {
+		return fmt.Errorf("XCCL %s completed but no performance rows were parsed", cfg.Test)
+	}
+	evaluation := evaluateXCCLResult(opts, plans, rows)
+	live.Finalize(evaluation)
+	return printXCCLResultEvaluation(opts, cases[0].Ranks, rows, evaluation)
+}
+
+// executeXCCLCase runs one mpirun and returns the parsed performance rows. The
+// caller owns the pass/fail decision so a multi-case run can keep going.
+func executeXCCLCase(opts Options, cfg spec.CheckXCCLConfig, plans []xcclTargetPlan, current xcclCase, workDir, marker string, multiHost bool, live *xcclLiveTracker, caseLog string) ([]xcclPerformanceRow, error) {
+	coordinator := plans[0].Target
+	totalRanks := current.Ranks
+	mpirunArgs := xcclMPIRunArgsForCase(cfg, current, workDir, totalRanks, multiHost)
 	mpirunCommand := xcclTrackedMPIRunCommand(workDir, marker, multiHost, xcclPlanAddresses(plans), mpirunArgs)
 	fmt.Fprintf(opts.Output, "INFO xccl mpirun coordinator=%s ranks=%d: %s\n", coordinator.Name, totalRanks, mpirunCommand)
+	var caseLogFile *os.File
+	if caseLog != "" {
+		file, err := os.OpenFile(caseLog, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("create XCCL case log %s: %w", caseLog, err)
+		}
+		caseLogFile = file
+		defer caseLogFile.Close()
+		fmt.Fprintf(caseLogFile, "# %s\n%s\n", current.label(), mpirunCommand)
+	}
 	var liveWriter *lineCallbackWriter
 	logWriter := &lineCallbackWriter{callback: func(line string) {
 		if strings.TrimSpace(line) == "" {
@@ -237,10 +309,16 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 		writers = append(writers, liveWriter)
 	}
 	writers = append(writers, logWriter)
+	if caseLogFile != nil {
+		writers = append(writers, caseLogFile)
+	}
 	liveStdout := io.MultiWriter(writers...)
 	liveStderr := &lineCallbackWriter{callback: func(line string) {
 		if strings.TrimSpace(line) == "" {
 			return
+		}
+		if caseLogFile != nil {
+			fmt.Fprintln(caseLogFile, "stderr: "+line)
 		}
 		fmt.Fprintln(opts.Output, "XCCL stderr: "+line)
 	}}
@@ -251,19 +329,21 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 	logWriter.Flush()
 	liveStderr.Flush()
 	if err != nil {
-		return fmt.Errorf("run XCCL %s on %d ranks: %w", cfg.Test, totalRanks, err)
+		return nil, err
 	}
 	rows := parseXCCLPerformanceRows(output)
-	if len(rows) == 0 {
-		return fmt.Errorf("XCCL %s completed but no performance rows were parsed", cfg.Test)
+	if len(rows) > 0 {
+		fmt.Fprintln(opts.Output, "INFO xccl accuracy check: disabled (-c 0 performance mode); bandwidth results exclude accuracy-check overhead")
 	}
-	fmt.Fprintln(opts.Output, "INFO xccl accuracy check: disabled (-c 0 performance mode); bandwidth results exclude accuracy-check overhead")
-	evaluation := evaluateXCCLResult(opts, plans, rows)
-	live.Finalize(evaluation)
-	return printXCCLResultEvaluation(opts, totalRanks, rows, evaluation)
+	return rows, nil
 }
 
 func validateXCCLConfig(cfg spec.CheckXCCLConfig) error {
+	return validateXCCLConfigForPreset(cfg, xcclPresetP800)
+}
+
+func validateXCCLConfigForPreset(cfg spec.CheckXCCLConfig, preset xcclPreset) error {
+	p900 := preset == xcclPresetP900
 	if strings.TrimSpace(cfg.MPICHArchive) == "" {
 		return errors.New("bundle check.xccl.mpich_archive is required")
 	}
@@ -298,35 +378,51 @@ func validateXCCLConfig(cfg spec.CheckXCCLConfig) error {
 	if !filepath.IsAbs(strings.TrimSpace(cfg.XPUHome)) {
 		return fmt.Errorf("bundle check.xccl.xpu_home must be an absolute path, got %q", cfg.XPUHome)
 	}
-	if _, ok := xcclCollectiveName(cfg.Test); !ok {
+	if _, ok := xcclCollectiveName(cfg.Test); !ok && !p900 {
 		return fmt.Errorf("bundle check.xccl.test %q is not supported", cfg.Test)
 	}
 	if cfg.StepFactor <= 0 || cfg.WarmupIterations < 0 || cfg.Iterations <= 0 || cfg.Timeout <= 0 || cfg.MinBusBandwidthGBs < 0 || cfg.Ranks < 0 {
 		return errors.New("bundle check.xccl step_factor, iterations, and timeout must be positive; warmup_iterations and min_bus_bandwidth_gbs must not be negative")
 	}
-	if strings.TrimSpace(cfg.MinBytes) == "" || strings.TrimSpace(cfg.MaxBytes) == "" || strings.TrimSpace(cfg.DataType) == "" {
+	if strings.TrimSpace(cfg.MinBytes) == "" || strings.TrimSpace(cfg.MaxBytes) == "" || (!p900 && strings.TrimSpace(cfg.DataType) == "") {
 		return errors.New("bundle check.xccl min_bytes, max_bytes, and data_type must not be empty")
 	}
+	if p900 {
+		if !cfg.Supernode {
+			return errors.New("the P900 XCCL preset requires bundle check.xccl.supernode=true; it enables BKCL_SWITCH_TOPO and BKCL_RDMA_VERBS, which the P900 scripts always export")
+		}
+		if _, err := xcclP900OperatorList(cfg); err != nil {
+			return err
+		}
+		if _, err := xcclP900RanksList(cfg); err != nil {
+			return err
+		}
+		if _, err := xcclP900UseSwitch(cfg); err != nil {
+			return err
+		}
+	}
 	layout := normalizedXCCLLayout(cfg.Layout)
-	if layout != "full_ring" && layout != "same_index" {
+	if !p900 && layout != "full_ring" && layout != "same_index" {
 		return fmt.Errorf("bundle check.xccl.layout %q is not supported; use full_ring or same_index", cfg.Layout)
 	}
 	ordering := normalizedXCCLXPUOrdering(cfg.XPUOrdering)
 	if ordering != "auto" && ordering != "rail_aligned" && ordering != "physical" {
 		return fmt.Errorf("bundle check.xccl.xpu_ordering %q is not supported; use auto, rail_aligned, or physical", cfg.XPUOrdering)
 	}
-	if layout == "same_index" && cfg.SplitStep <= 0 {
+	if layout == "same_index" && cfg.SplitStep <= 0 && !p900 {
 		return errors.New("bundle check.xccl.split_step must be positive for same_index layout")
 	}
-	if cfg.SplitOperation < 0 {
+	if cfg.SplitOperation < 0 && !p900 {
 		return errors.New("bundle check.xccl.split_operation must not be negative")
 	}
 	evaluationMode := normalizedXCCLEvaluationMode(cfg.EvaluationMode)
-	if evaluationMode != "auto" && evaluationMode != "manual" && evaluationMode != "disabled" {
-		return fmt.Errorf("bundle check.xccl.evaluation_mode %q is not supported; use auto, manual, or disabled", cfg.EvaluationMode)
-	}
-	if evaluationMode == "manual" && cfg.MinBusBandwidthGBs <= 0 {
-		return errors.New("bundle check.xccl.min_bus_bandwidth_gbs must be positive in manual evaluation mode")
+	if !p900 {
+		if evaluationMode != "auto" && evaluationMode != "manual" && evaluationMode != "disabled" {
+			return fmt.Errorf("bundle check.xccl.evaluation_mode %q is not supported; use auto, manual, or disabled", cfg.EvaluationMode)
+		}
+		if evaluationMode == "manual" && cfg.MinBusBandwidthGBs <= 0 {
+			return errors.New("bundle check.xccl.min_bus_bandwidth_gbs must be positive in manual evaluation mode")
+		}
 	}
 	protected := map[string]bool{
 		"PATH": true, "LD_LIBRARY_PATH": true, "XPU_HOME": true, "XPU_VISIBLE_DEVICES": true, "CUDA_VISIBLE_DEVICES": true,
@@ -334,6 +430,12 @@ func validateXCCLConfig(cfg spec.CheckXCCLConfig) error {
 		"BKCL_RDMA_NICS": true, "BKCL_FORCE_RDMA_NICS_ORDER": true, "BKCL_SOCKET_IFNAME": true,
 		"MPIR_CVAR_CH3_INTERFACE_HOSTNAME": true, "MPICH_INTERFACE_HOSTNAME": true,
 		"BKCL_SWITCH_TOPO": true, "BKCL_RDMA_VERBS": true,
+	}
+	if p900 {
+		// Both are resolved by the preset itself: the switch width comes from
+		// the per-host BMC FRU, and the switch subset from use_switch.
+		protected["BKCL_SWITCH_10BIT"] = true
+		protected["BKCL_USE_SWITCH"] = true
 	}
 	for key, value := range cfg.Environment {
 		if !validEnvironmentName(key) {
@@ -1145,7 +1247,11 @@ func xcclAuthorizeKeyCommand(workRoot, workDir, marker string) string {
 }
 
 func xcclRankScript(cfg spec.CheckXCCLConfig, plan xcclTargetPlan, workDir string, multiHost bool) string {
-	env := xcclManagedRankEnvironment(cfg, plan, workDir, multiHost)
+	return xcclRankScriptForPreset(cfg, plan, workDir, multiHost, xcclPresetP800)
+}
+
+func xcclRankScriptForPreset(cfg spec.CheckXCCLConfig, plan xcclTargetPlan, workDir string, multiHost bool, preset xcclPreset) string {
+	env := xcclManagedRankEnvironmentForPreset(cfg, plan, workDir, multiHost, preset)
 	keys := make([]string, 0, len(env))
 	for key := range env {
 		keys = append(keys, key)
@@ -1155,7 +1261,7 @@ func xcclRankScript(cfg spec.CheckXCCLConfig, plan xcclTargetPlan, workDir strin
 	lines := []string{
 		"#!/bin/sh",
 		"set -eu",
-		"unset XPU_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES BKCL_ENABLE_XDR BKCL_USE_XDR_COPY BKCL_SWITCH_TOPO BKCL_RDMA_VERBS BKCL_TREE_THRESHOLD BKCL_DEBUG BKCL_PERF_DEBUG BKCL_MPIRUN_PRINT_MISMATCH BKCL_RDMA_PROXY_DISABLE BKCL_RING_BUFFER_SIZE BKCL_RING_BUFFER_GM BKCL_RING_OPT BKCL_FLAT_RING BKCL_USE_AR BKCL_USE_RDMA BKCL_FORCE_L3_RDMA BKCL_XLINK_D2D BKCL_XLINK_C2C BKCL_XLINK_ETH XPU_ZEBU_MODE BCCL_TRACE_HANG_ENABLE BCCL_UNIX_SOCKET_PATH BCCL_ERROR_FILE 2>/dev/null || true",
+		"unset XPU_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES BKCL_ENABLE_XDR BKCL_USE_XDR_COPY BKCL_SWITCH_TOPO BKCL_RDMA_VERBS BKCL_TREE_THRESHOLD BKCL_DEBUG BKCL_PERF_DEBUG BKCL_MPIRUN_PRINT_MISMATCH BKCL_RDMA_PROXY_DISABLE BKCL_RING_BUFFER_SIZE BKCL_RING_BUFFER_GM BKCL_RING_OPT BKCL_FLAT_RING BKCL_USE_AR BKCL_USE_RDMA BKCL_FORCE_L3_RDMA BKCL_XLINK_D2D BKCL_XLINK_C2C BKCL_XLINK_ETH XPU_ZEBU_MODE BCCL_TRACE_HANG_ENABLE BCCL_UNIX_SOCKET_PATH BCCL_ERROR_FILE BKCL_SWITCH_10BIT BKCL_USE_SWITCH FI_SOCKETS_IFACE 2>/dev/null || true",
 		fmt.Sprintf("export XPU_HOME=%s", shellQuote(strings.TrimRight(cfg.XPUHome, "/"))),
 		fmt.Sprintf("if [ -n \"${PATH:-}\" ]; then export PATH=%s:\"$PATH\"; else export PATH=%s; fi", shellQuote(xcclMPICHPrefix+"/bin:"+strings.TrimRight(cfg.XPUHome, "/")+"/bin"), shellQuote(xcclMPICHPrefix+"/bin:"+strings.TrimRight(cfg.XPUHome, "/")+"/bin")),
 		fmt.Sprintf("if [ -n \"${LD_LIBRARY_PATH:-}\" ]; then export LD_LIBRARY_PATH=%s:\"$LD_LIBRARY_PATH\"; else export LD_LIBRARY_PATH=%s; fi", shellQuote(xcclLibraryPath(cfg, workDir)), shellQuote(xcclLibraryPath(cfg, workDir))),
@@ -1176,6 +1282,11 @@ func xcclRankScript(cfg spec.CheckXCCLConfig, plan xcclTargetPlan, workDir strin
 }
 
 func xcclManagedRankEnvironment(cfg spec.CheckXCCLConfig, plan xcclTargetPlan, workDir string, multiHost bool) map[string]string {
+	return xcclManagedRankEnvironmentForPreset(cfg, plan, workDir, multiHost, xcclPresetP800)
+}
+
+func xcclManagedRankEnvironmentForPreset(cfg spec.CheckXCCLConfig, plan xcclTargetPlan, workDir string, multiHost bool, preset xcclPreset) map[string]string {
+	p900 := preset == xcclPresetP900
 	env := map[string]string{
 		"BKCL_TIMEOUT":               strconv.Itoa(cfg.Timeout),
 		"BKCL_RDMA_NICS":             strings.Join(plan.RDMANICOrder, ","),
@@ -1197,8 +1308,13 @@ func xcclManagedRankEnvironment(cfg spec.CheckXCCLConfig, plan xcclTargetPlan, w
 	}
 	multiHostDefaults := xcclMultiHostEnvironmentDefaults()
 	if multiHost {
-		for key, value := range multiHostDefaults {
-			env[key] = value
+		// The P900 scripts drive a switch-only fabric and set their own tuning
+		// in the bundle environment, so the P800 multi-host defaults must not
+		// leak into the P900 preset.
+		if !p900 {
+			for key, value := range multiHostDefaults {
+				env[key] = value
+			}
 		}
 		visibleDevices := xcclPlanVisibleDevices(plan)
 		env["CUDA_VISIBLE_DEVICES"] = visibleDevices
@@ -1227,6 +1343,18 @@ func xcclManagedRankEnvironment(cfg spec.CheckXCCLConfig, plan xcclTargetPlan, w
 			}
 		}
 		env[key] = value
+	}
+	if p900 {
+		// Resolved per host or per run, so the bundle cannot pin them.
+		if plan.Switch10Bit != "" {
+			env["BKCL_SWITCH_10BIT"] = plan.Switch10Bit
+		}
+		if useSwitch, err := xcclP900UseSwitch(cfg); err == nil {
+			env["BKCL_USE_SWITCH"] = useSwitch
+		}
+		if plan.FISocketsIface != "" {
+			env["FI_SOCKETS_IFACE"] = plan.FISocketsIface
+		}
 	}
 	return env
 }
@@ -1261,14 +1389,21 @@ func xcclRuntimeSubdir(workDir, name string) string {
 }
 
 func xcclPreviewRankEnvironment(cfg spec.CheckXCCLConfig, multiHost bool) map[string]string {
+	return xcclPreviewRankEnvironmentForPreset(cfg, multiHost, xcclPresetP800)
+}
+
+func xcclPreviewRankEnvironmentForPreset(cfg spec.CheckXCCLConfig, multiHost bool, preset xcclPreset) map[string]string {
 	plan := xcclTargetPlan{XPUCount: 0}
-	env := xcclManagedRankEnvironment(cfg, plan, "<run>", multiHost)
+	env := xcclManagedRankEnvironmentForPreset(cfg, plan, "<run>", multiHost, preset)
 	env["XPU_HOME"] = strings.TrimRight(cfg.XPUHome, "/")
 	env["PATH"] = xcclMPICHPrefix + "/bin:" + strings.TrimRight(cfg.XPUHome, "/") + "/bin:${PATH:-}"
 	env["LD_LIBRARY_PATH"] = "<run>/runtime/xccl_Linux_x86_64/so:" + xcclMPICHPrefix + "/lib:" + strings.TrimRight(cfg.XPUHome, "/") + "/so:...:${LD_LIBRARY_PATH:-}"
 	dynamicKeys := []string{"BKCL_RDMA_NICS", "BKCL_FORCE_RDMA_NICS_ORDER", "BKCL_SOCKET_IFNAME", "MPIR_CVAR_CH3_INTERFACE_HOSTNAME", "MPICH_INTERFACE_HOSTNAME"}
 	if multiHost {
 		dynamicKeys = append(dynamicKeys, "CUDA_VISIBLE_DEVICES", "XPU_VISIBLE_DEVICES")
+	}
+	if preset == xcclPresetP900 {
+		dynamicKeys = append(dynamicKeys, "BKCL_SWITCH_10BIT", "FI_SOCKETS_IFACE")
 	}
 	for _, key := range dynamicKeys {
 		if _, ok := env[key]; !ok || env[key] == "" {
@@ -1279,8 +1414,12 @@ func xcclPreviewRankEnvironment(cfg spec.CheckXCCLConfig, multiHost bool) map[st
 }
 
 func printXCCLRankEnvironments(opts Options, cfg spec.CheckXCCLConfig, plans []xcclTargetPlan, workDir string, multiHost bool) {
+	printXCCLRankEnvironmentsForPreset(opts, cfg, plans, workDir, multiHost, xcclPresetP800)
+}
+
+func printXCCLRankEnvironmentsForPreset(opts Options, cfg spec.CheckXCCLConfig, plans []xcclTargetPlan, workDir string, multiHost bool, preset xcclPreset) {
 	for _, plan := range plans {
-		env := xcclManagedRankEnvironment(cfg, plan, workDir, multiHost)
+		env := xcclManagedRankEnvironmentForPreset(cfg, plan, workDir, multiHost, preset)
 		env["XPU_HOME"] = strings.TrimRight(cfg.XPUHome, "/")
 		env["PATH"] = xcclMPICHPrefix + "/bin:" + strings.TrimRight(cfg.XPUHome, "/") + "/bin:${PATH:-}"
 		env["LD_LIBRARY_PATH"] = xcclLibraryPath(cfg, workDir) + ":${LD_LIBRARY_PATH:-}"
@@ -1379,43 +1518,7 @@ func xcclTemporarySSHProbeCommand(plans []xcclTargetPlan, workDir string) string
 }
 
 func xcclMPIRunArgs(cfg spec.CheckXCCLConfig, workDir string, totalRanks int, multiHost bool) []string {
-	args := []string{xcclMPICHPrefix + "/bin/mpiexec.hydra"}
-	if multiHost {
-		args = append(args,
-			"-launcher", "ssh",
-			"-launcher-exec", filepath.Join(workDir, "ssh-wrapper"),
-			"-f", filepath.Join(workDir, "hosts"),
-		)
-	} else {
-		args = append(args, "-launcher", "fork")
-	}
-	collective, _ := xcclCollectiveName(cfg.Test)
-	args = append(args,
-		"-np", strconv.Itoa(totalRanks),
-		"-wdir", workDir,
-		filepath.Join(workDir, "run-rank.sh"),
-		"-O", collective,
-		"-x", "1",
-		"-b", cfg.MinBytes,
-		"-e", cfg.MaxBytes,
-		"-f", strconv.Itoa(cfg.StepFactor),
-	)
-	if cfg.WarmupIterations > 0 {
-		args = append(args, "-w", strconv.Itoa(cfg.WarmupIterations))
-	}
-	args = append(args,
-		"-n", strconv.Itoa(cfg.Iterations),
-		"-c", "0",
-		"-d", cfg.DataType,
-	)
-	if normalizedXCCLLayout(cfg.Layout) == "same_index" {
-		args = append(args,
-			"--split_mode",
-			"--split_step", strconv.Itoa(cfg.SplitStep),
-			"--split_op", strconv.Itoa(cfg.SplitOperation),
-		)
-	}
-	return args
+	return xcclMPIRunArgsForCase(cfg, xcclCase{Operator: cfg.Test, Ranks: totalRanks, DataType: cfg.DataType}, workDir, totalRanks, multiHost)
 }
 
 func xcclCollectiveName(test string) (string, bool) {

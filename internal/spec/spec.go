@@ -340,6 +340,32 @@ type XREConfig struct {
 	CardModel string `json:"card_model"`
 }
 
+// Supported card models. The XCCL check preset and the XRE stage both key off
+// this value, so it lives in one place.
+const (
+	CardModelP800 = "P800"
+	CardModelP900 = "P900"
+)
+
+// NormalizeCardModel accepts the supported card models case-insensitively and
+// rejects everything else, including an empty value.
+func NormalizeCardModel(value string) (string, error) {
+	cardModel := strings.ToUpper(strings.TrimSpace(value))
+	switch cardModel {
+	case CardModelP800, CardModelP900:
+		return cardModel, nil
+	case "":
+		return "", errors.New("xre.card_model is required; supported values: P800, P900")
+	default:
+		return "", fmt.Errorf("unsupported xre.card_model %q; supported values: P800, P900", value)
+	}
+}
+
+// IsP900 reports whether the bundle targets the P900 card model.
+func (b Bundle) IsP900() bool {
+	return strings.EqualFold(strings.TrimSpace(b.XRE.CardModel), CardModelP900)
+}
+
 type MlxConfig struct {
 	DeviceGlob string            `json:"device_glob"`
 	Settings   map[string]string `json:"settings"`
@@ -657,6 +683,12 @@ type CheckXCCLConfig struct {
 	MPIInterface       string            `json:"mpi_interface"`
 	MinBusBandwidthGBs float64           `json:"min_bus_bandwidth_gbs"`
 	Environment        map[string]string `json:"environment"`
+	// Operators, RanksList, and UseSwitch are P900-only. They describe the
+	// multi-case matrix the P900 preset runs; the P800 preset keeps using the
+	// single Test/Ranks pair above.
+	Operators string `json:"operators,omitempty"`
+	RanksList string `json:"ranks_list,omitempty"`
+	UseSwitch string `json:"use_switch,omitempty"`
 }
 
 func (c CheckXCCLConfig) TopologyValidationEnabled() bool {
@@ -867,7 +899,7 @@ func (b *Bundle) ApplyDefaults() {
 	if b.Check.XCCL.Iterations == 0 {
 		b.Check.XCCL.Iterations = 20
 	}
-	if b.Check.XCCL.DataType == "" {
+	if b.Check.XCCL.DataType == "" && !b.IsP900() {
 		b.Check.XCCL.DataType = "fp16"
 	}
 	if b.Check.XCCL.Timeout == 0 {

@@ -33,8 +33,14 @@ type Options struct {
 	BandwidthModes []string
 	DryRun         bool
 	LiveOutput     bool
-	Output         io.Writer
-	Context        context.Context
+	// AssumeYes accepts prompts that would otherwise need an operator, such as
+	// the P900 mixed switch-width confirmation.
+	AssumeYes bool
+	// report is the run's report collector. It is set by Run so sub-checks can
+	// attach raw artifacts that must survive in the persisted archive.
+	report  *checkReport
+	Output  io.Writer
+	Context context.Context
 	// RemoteCommandTimeout overrides the fixed per-command deadline. Zero keeps
 	// defaultRemoteCommandTimeout.
 	RemoteCommandTimeout time.Duration
@@ -292,6 +298,10 @@ type xcclTargetPlan struct {
 	Mapping         []string
 	SocketInterface string
 	MPIInterfaceIP  string
+	// Switch10Bit and FISocketsIface are resolved by the P900 preset only. An
+	// empty value keeps the variable out of the rank environment entirely.
+	Switch10Bit    string
+	FISocketsIface string
 }
 
 type xcclPerformanceRow struct {

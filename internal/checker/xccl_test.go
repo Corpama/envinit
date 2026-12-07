@@ -616,7 +616,7 @@ func TestRunXCCLDryRunDiscoversTopologyAndPrintsEnvironment(t *testing.T) {
 			t.Fatalf("write artifact: %v", err)
 		}
 	}
-	bundle := spec.Bundle{Check: spec.CheckConfig{XCCL: spec.CheckXCCLConfig{
+	bundle := spec.Bundle{XRE: spec.XREConfig{CardModel: "P800"}, Check: spec.CheckConfig{XCCL: spec.CheckXCCLConfig{
 		Enabled:      true,
 		MPICHArchive: mpichArchive,
 		XCCLArchive:  xcclArchive,
@@ -691,7 +691,7 @@ func TestRunSingleHostXCCLDryRunUsesLocalLauncherWithoutSSHAuthorization(t *test
 			t.Fatalf("write artifact: %v", err)
 		}
 	}
-	bundle := spec.Bundle{Check: spec.CheckConfig{XCCL: spec.CheckXCCLConfig{
+	bundle := spec.Bundle{XRE: spec.XREConfig{CardModel: "P800"}, Check: spec.CheckConfig{XCCL: spec.CheckXCCLConfig{
 		Enabled:      true,
 		MPICHArchive: mpichArchive,
 		XCCLArchive:  xcclArchive,

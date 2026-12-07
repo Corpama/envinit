@@ -366,15 +366,14 @@ func (a *App) reloadKunlunModulesSerially() error {
 }
 
 func normalizeXRECardModel(value string) (string, error) {
-	cardModel := strings.ToUpper(strings.TrimSpace(value))
-	switch cardModel {
-	case xreCardModelP800, xreCardModelP900:
-		return cardModel, nil
-	case "":
-		return "", errors.New("xre.card_model is required when xre_installer is configured; supported values: P800, P900")
-	default:
-		return "", fmt.Errorf("unsupported xre.card_model %q; supported values: P800, P900", value)
+	cardModel, err := spec.NormalizeCardModel(value)
+	if err != nil {
+		if strings.TrimSpace(value) == "" {
+			return "", errors.New("xre.card_model is required when xre_installer is configured; supported values: P800, P900")
+		}
+		return "", err
 	}
+	return cardModel, nil
 }
 
 func classifyP800PartNumbers(output string) (string, []string, error) {

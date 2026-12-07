@@ -336,15 +336,45 @@ func (m checkWizardModel) parameterRows() []wizardParamRow {
 	}
 	if m.runXCCL {
 		multiHost := m.selectedHostCount() > 1
+		p900 := m.bundle.IsP900()
 		scope := "single_host"
 		if multiHost {
 			scope = "multi_host"
-			rows = append(rows,
-				wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false},
-				wizardParamRow{"xccl_layout", "XCCL / multi-host layout", normalizedXCCLLayout(m.bundle.Check.XCCL.Layout), false, true},
-				wizardParamRow{"xccl_xpu_ordering", "XCCL / XPU ordering", xcclXPUOrderingLabel(m.bundle.Check.XCCL), false, true})
+			if p900 {
+				rows = append(rows,
+					wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false},
+					wizardParamRow{"xccl_xpu_ordering", "XCCL / XPU ordering", xcclXPUOrderingLabel(m.bundle.Check.XCCL), false, true})
+			} else {
+				rows = append(rows,
+					wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false},
+					wizardParamRow{"xccl_layout", "XCCL / multi-host layout", normalizedXCCLLayout(m.bundle.Check.XCCL.Layout), false, true},
+					wizardParamRow{"xccl_xpu_ordering", "XCCL / XPU ordering", xcclXPUOrderingLabel(m.bundle.Check.XCCL), false, true})
+			}
 		} else {
 			rows = append(rows, wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false})
+		}
+		if p900 {
+			// The P900 preset runs one mpirun per case and never judges
+			// bandwidth, so the P800-only rows would only mislead.
+			rows = append(rows,
+				wizardParamRow{"xccl_operators", "XCCL / operators (all or list)", valueOrDefault(m.bundle.Check.XCCL.Operators, "all_to_all"), false, false},
+				wizardParamRow{"xccl_ranks_list", "XCCL / ranks list (-=discovered)", valueOrDash(m.bundle.Check.XCCL.RanksList), false, false},
+				wizardParamRow{"xccl_use_switch", "XCCL / use switch (-=0,1,2,3)", valueOrDefault(m.bundle.Check.XCCL.UseSwitch, "0,1,2,3"), false, false},
+				wizardParamRow{"xccl_min", "XCCL / minimum bytes", m.bundle.Check.XCCL.MinBytes, false, false},
+				wizardParamRow{"xccl_max", "XCCL / maximum bytes", m.bundle.Check.XCCL.MaxBytes, false, false},
+				wizardParamRow{"xccl_step", "XCCL / size step factor", strconv.Itoa(m.bundle.Check.XCCL.StepFactor), false, false},
+				wizardParamRow{"xccl_warmup", "XCCL / warmup iterations", strconv.Itoa(m.bundle.Check.XCCL.WarmupIterations), false, false},
+				wizardParamRow{"xccl_iters", "XCCL / iterations", strconv.Itoa(m.bundle.Check.XCCL.Iterations), false, false},
+				wizardParamRow{"xccl_dtype", "XCCL / data type (-=omit -d)", valueOrDash(m.bundle.Check.XCCL.DataType), false, false},
+				wizardParamRow{"xccl_timeout", "XCCL / timeout seconds", strconv.Itoa(m.bundle.Check.XCCL.Timeout), false, false},
+				wizardParamRow{"xccl_xdr", "XCCL / XDR", boolLabel(boolPointerValue(m.bundle.Check.XCCL.EnableXDR)), true, false},
+				wizardParamRow{"xccl_supernode", "XCCL / supernode profile (P900 requires true)", boolLabel(m.bundle.Check.XCCL.Supernode), false, false},
+				wizardParamRow{"xccl_socket", "XCCL / BKCL socket interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.SocketInterface), false, false},
+				wizardParamRow{"xccl_mpi_interface", "XCCL / MPI interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.MPIInterface), false, false})
+			if multiHost {
+				rows = append(rows, wizardParamRow{"xccl_validate_topology", "XCCL / cross-host topology validation", boolLabel(m.bundle.Check.XCCL.TopologyValidationEnabled()), true, false})
+			}
+			return rows
 		}
 		evaluationValue := xcclWizardEvaluationLabel(m.bundle.Check.XCCL, multiHost)
 		evaluationCycle := multiHost
@@ -411,7 +441,11 @@ func (m checkWizardModel) environmentRows() []wizardParamRow {
 		return nil
 	}
 	cfg := effectiveXCCLConfig(m.bundle.Check.XCCL, m.selectedHostCount() > 1)
-	env := xcclPreviewRankEnvironment(cfg, m.selectedHostCount() > 1)
+	preset := xcclPresetP800
+	if m.bundle.IsP900() {
+		preset = xcclPresetP900
+	}
+	env := xcclPreviewRankEnvironmentForPreset(cfg, m.selectedHostCount() > 1, preset)
 	keys := make([]string, 0, len(env))
 	for key := range env {
 		keys = append(keys, key)
@@ -781,10 +815,40 @@ func (m *checkWizardModel) applyEditedValue() error {
 		}
 		m.bundle.Check.XCCL.Iterations = n
 	case "xccl_dtype":
-		if value == "" {
+		if value == "" && !m.bundle.IsP900() {
 			return fmt.Errorf("XCCL data type is required")
 		}
+		if value == "-" || strings.EqualFold(value, "auto") {
+			value = ""
+		}
 		m.bundle.Check.XCCL.DataType = value
+	case "xccl_operators":
+		candidate := m.bundle.Check.XCCL
+		candidate.Operators = value
+		if _, err := xcclP900OperatorList(candidate); err != nil {
+			return err
+		}
+		m.bundle.Check.XCCL.Operators = value
+	case "xccl_ranks_list":
+		if value == "-" || strings.EqualFold(value, "auto") {
+			value = ""
+		}
+		candidate := m.bundle.Check.XCCL
+		candidate.RanksList = value
+		if _, err := xcclP900RanksList(candidate); err != nil {
+			return err
+		}
+		m.bundle.Check.XCCL.RanksList = value
+	case "xccl_use_switch":
+		if value == "-" || strings.EqualFold(value, "auto") {
+			value = ""
+		}
+		candidate := m.bundle.Check.XCCL
+		candidate.UseSwitch = value
+		if _, err := xcclP900UseSwitch(candidate); err != nil {
+			return err
+		}
+		m.bundle.Check.XCCL.UseSwitch = value
 	case "xccl_timeout":
 		n, err := positive("XCCL timeout", false)
 		if err != nil {
@@ -976,6 +1040,13 @@ func bandwidthThresholdReview(config spec.CheckBandwidthConfig) string {
 func valueOrDash(value string) string {
 	if strings.TrimSpace(value) == "" {
 		return "-"
+	}
+	return strings.TrimSpace(value)
+}
+
+func valueOrDefault(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
 	}
 	return strings.TrimSpace(value)
 }
