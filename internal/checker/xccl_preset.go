@@ -106,6 +106,50 @@ func xcclP900RanksList(cfg spec.CheckXCCLConfig) ([]int, error) {
 	return ranks, nil
 }
 
+// xcclP900ManagedEnvironment lists the variables envinit resolves per host or
+// per run on P900: topology discovery, runtime paths and the BMC FRU switch
+// width. They stay out of the bundle so a stale value can never override what
+// the machine actually reports.
+var xcclP900ManagedEnvironment = []string{
+	"PATH", "LD_LIBRARY_PATH", "XPU_HOME",
+	"XPU_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES",
+	"BKCL_RDMA_NICS", "BKCL_FORCE_RDMA_NICS_ORDER", "BKCL_SOCKET_IFNAME",
+	"MPIR_CVAR_CH3_INTERFACE_HOSTNAME", "MPICH_INTERFACE_HOSTNAME",
+	"BCCL_UNIX_SOCKET_PATH", "BCCL_ERROR_FILE",
+	"BKCL_SWITCH_10BIT", "FI_SOCKETS_IFACE",
+}
+
+// xcclP900RequiredEnvironment lists the constant switch-fabric tuning the P900
+// scripts always export. The P900 preset does not inject them: they have to be
+// visible in check.xccl.environment so operators can see exactly what a run
+// exports, and a bundle that omits one fails instead of silently running with a
+// different fabric configuration.
+var xcclP900RequiredEnvironment = []string{
+	"BKCL_SWITCH_TOPO", "BKCL_RDMA_VERBS", "BKCL_TREE_THRESHOLD",
+	"BKCL_MNXLINK", "BKCL_SWITCH_ONLY",
+}
+
+func xcclP900MissingEnvironment(cfg spec.CheckXCCLConfig) []string {
+	var missing []string
+	for _, key := range xcclP900RequiredEnvironment {
+		if strings.TrimSpace(cfg.Environment[key]) == "" {
+			missing = append(missing, key)
+		}
+	}
+	return missing
+}
+
+// xcclP900EnvironmentValue reports the bundle value for a key the P900 preset
+// also derives from a dedicated field. The environment wins so the exported
+// value is always the one operators can read in the bundle.
+func xcclP900EnvironmentValue(cfg spec.CheckXCCLConfig, key string) (string, bool) {
+	value, ok := cfg.Environment[key]
+	if !ok || strings.TrimSpace(value) == "" {
+		return "", false
+	}
+	return value, true
+}
+
 func xcclP900UseSwitch(cfg spec.CheckXCCLConfig) (string, error) {
 	raw := strings.TrimSpace(cfg.UseSwitch)
 	if raw == "" {

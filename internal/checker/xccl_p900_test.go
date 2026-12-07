@@ -36,9 +36,15 @@ func p900Config(t *testing.T) spec.CheckXCCLConfig {
 		Supernode:    true,
 		EnableXDR:    &enableXDR,
 		Environment: map[string]string{
+			"BKCL_SWITCH_TOPO":    "1",
+			"BKCL_RDMA_VERBS":     "1",
 			"BKCL_TREE_THRESHOLD": "0",
 			"BKCL_MNXLINK":        "1",
 			"BKCL_SWITCH_ONLY":    "1",
+			"BKCL_USE_SWITCH":     "0,1,2,3",
+			"BKCL_TIMEOUT":        "600",
+			"BKCL_ENABLE_XDR":     "1",
+			"BKCL_USE_XDR_COPY":   "1",
 		},
 	}
 }
@@ -65,6 +71,9 @@ func TestP900RequiresSupernode(t *testing.T) {
 	}
 	cfg.Test = "all_reduce"
 	cfg.DataType = "fp16"
+	// The P800 preset keeps these variables managed by envinit, so a P800
+	// bundle must not carry the P900 environment set.
+	cfg.Environment = map[string]string{"BKCL_MNXLINK": "1", "BKCL_SWITCH_ONLY": "1"}
 	if err := validateXCCLConfigForPreset(cfg, xcclPresetP800); err != nil {
 		t.Fatalf("P800 must not require supernode: %v", err)
 	}
@@ -74,12 +83,79 @@ func TestP900RejectsBundleManagedSwitchVariables(t *testing.T) {
 	cfg := p900Config(t)
 	cfg.Environment["BKCL_SWITCH_10BIT"] = "1"
 	if err := validateXCCLConfigForPreset(cfg, xcclPresetP900); err == nil || !strings.Contains(err.Error(), "BKCL_SWITCH_10BIT") {
-		t.Fatalf("bundle must not pin BKCL_SWITCH_10BIT on P900: %v", err)
+		t.Fatalf("bundle must not pin the FRU-detected BKCL_SWITCH_10BIT on P900: %v", err)
 	}
 	cfg = p900Config(t)
-	cfg.Environment["BKCL_USE_SWITCH"] = "0"
-	if err := validateXCCLConfigForPreset(cfg, xcclPresetP900); err == nil || !strings.Contains(err.Error(), "BKCL_USE_SWITCH") {
-		t.Fatalf("bundle must not pin BKCL_USE_SWITCH on P900: %v", err)
+	cfg.Environment["FI_SOCKETS_IFACE"] = "eth0"
+	if err := validateXCCLConfigForPreset(cfg, xcclPresetP900); err == nil || !strings.Contains(err.Error(), "FI_SOCKETS_IFACE") {
+		t.Fatalf("bundle must not pin the mirrored FI_SOCKETS_IFACE on P900: %v", err)
+	}
+	cfg = p900Config(t)
+	cfg.Environment["BKCL_SOCKET_IFNAME"] = "eth0"
+	if err := validateXCCLConfigForPreset(cfg, xcclPresetP900); err == nil || !strings.Contains(err.Error(), "BKCL_SOCKET_IFNAME") {
+		t.Fatalf("bundle must not pin the discovered BKCL_SOCKET_IFNAME on P900: %v", err)
+	}
+}
+
+func TestP900RequiresSwitchFabricEnvironment(t *testing.T) {
+	cfg := p900Config(t)
+	delete(cfg.Environment, "BKCL_SWITCH_TOPO")
+	delete(cfg.Environment, "BKCL_MNXLINK")
+	err := validateXCCLConfigForPreset(cfg, xcclPresetP900)
+	if err == nil || !strings.Contains(err.Error(), "BKCL_SWITCH_TOPO") || !strings.Contains(err.Error(), "BKCL_MNXLINK") {
+		t.Fatalf("P900 must fail when the switch-fabric tuning is not visible in the bundle: %v", err)
+	}
+	// P800 keeps injecting these values itself.
+	delete(cfg.Environment, "BKCL_SWITCH_TOPO")
+	delete(cfg.Environment, "BKCL_MNXLINK")
+	cfg.Environment = map[string]string{"BKCL_TREE_THRESHOLD": "0", "BKCL_SWITCH_ONLY": "1"}
+	cfg.Supernode = false
+	cfg.Test = "all_reduce"
+	cfg.DataType = "fp16"
+	if err := validateXCCLConfigForPreset(cfg, xcclPresetP800); err != nil {
+		t.Fatalf("P800 must not require the P900 environment set: %v", err)
+	}
+}
+
+func TestP900EnvironmentOwnsConstantTuning(t *testing.T) {
+	cfg := p900Config(t)
+	cfg.UseSwitch = "0"
+	cfg.Timeout = 120
+	enableXDR := false
+	cfg.EnableXDR = &enableXDR
+	plan := xcclTargetPlan{XPUCount: 8, RDMANICOrder: []string{"ens11np0"}, Switch10Bit: "0", FISocketsIface: "bond0"}
+	env := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", true, xcclPresetP900)
+	for key, want := range map[string]string{
+		// Written in the bundle, so the bundle value is what gets exported.
+		"BKCL_USE_SWITCH":     "0,1,2,3",
+		"BKCL_TIMEOUT":        "600",
+		"BKCL_ENABLE_XDR":     "1",
+		"BKCL_USE_XDR_COPY":   "1",
+		"BKCL_SWITCH_TOPO":    "1",
+		"BKCL_RDMA_VERBS":     "1",
+		"BKCL_TREE_THRESHOLD": "0",
+		// Still resolved per host.
+		"BKCL_SWITCH_10BIT": "0",
+		"FI_SOCKETS_IFACE":  "bond0",
+	} {
+		if env[key] != want {
+			t.Fatalf("env[%s] = %q, want %q", key, env[key], want)
+		}
+	}
+}
+
+func TestP900FallsBackToFieldsWithoutEnvironment(t *testing.T) {
+	cfg := p900Config(t)
+	delete(cfg.Environment, "BKCL_USE_SWITCH")
+	delete(cfg.Environment, "BKCL_TIMEOUT")
+	delete(cfg.Environment, "BKCL_ENABLE_XDR")
+	delete(cfg.Environment, "BKCL_USE_XDR_COPY")
+	cfg.UseSwitch = "0,2"
+	cfg.Timeout = 300
+	plan := xcclTargetPlan{XPUCount: 8}
+	env := xcclManagedRankEnvironmentForPreset(cfg, plan, "/tmp/run", true, xcclPresetP900)
+	if env["BKCL_USE_SWITCH"] != "0,2" || env["BKCL_TIMEOUT"] != "300" || env["BKCL_ENABLE_XDR"] != "1" || env["BKCL_USE_XDR_COPY"] != "1" {
+		t.Fatalf("field fallback changed: %v", env)
 	}
 }
 

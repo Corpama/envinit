@@ -118,7 +118,6 @@
       "xpu_home": "/usr/local/xpu",
       "operators": "all_to_all",
       "ranks_list": "",
-      "use_switch": "0,1,2,3",
       "min_bytes": "1m",
       "max_bytes": "512m",
       "step_factor": 2,
@@ -136,9 +135,15 @@
       "mpi_interface": "",
       "min_bus_bandwidth_gbs": 0,
       "environment": {
+        "BKCL_SWITCH_TOPO": "1",
+        "BKCL_RDMA_VERBS": "1",
         "BKCL_TREE_THRESHOLD": "0",
         "BKCL_MNXLINK": "1",
-        "BKCL_SWITCH_ONLY": "1"
+        "BKCL_SWITCH_ONLY": "1",
+        "BKCL_USE_SWITCH": "0,1,2,3",
+        "BKCL_TIMEOUT": "600",
+        "BKCL_ENABLE_XDR": "1",
+        "BKCL_USE_XDR_COPY": "1"
       }
     }
   },

@@ -165,10 +165,19 @@ func TestP900BundlesAreSelfContained(t *testing.T) {
 			}
 			environment, _ := xccl["environment"].(map[string]any)
 			assertJSONEqual(t, environment, map[string]any{
+				"BKCL_SWITCH_TOPO":    "1",
+				"BKCL_RDMA_VERBS":     "1",
 				"BKCL_TREE_THRESHOLD": "0",
 				"BKCL_MNXLINK":        "1",
 				"BKCL_SWITCH_ONLY":    "1",
+				"BKCL_USE_SWITCH":     "0,1,2,3",
+				"BKCL_TIMEOUT":        "600",
+				"BKCL_ENABLE_XDR":     "1",
+				"BKCL_USE_XDR_COPY":   "1",
 			})
+			if _, ok := xccl["use_switch"]; ok {
+				t.Fatal("P900 bundle pins BKCL_USE_SWITCH in environment, so check.xccl.use_switch would be a second source")
+			}
 		})
 	}
 }

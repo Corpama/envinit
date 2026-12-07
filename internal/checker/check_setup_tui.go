@@ -302,36 +302,39 @@ func (m checkWizardModel) checkRows() []wizardCheckRow {
 type wizardParamRow struct {
 	key, label, value string
 	toggle, cycle     bool
+	// readOnly marks a row whose value is owned by the bundle, for example a
+	// P900 variable that check.xccl.environment already pins.
+	readOnly bool
 }
 
 func (m checkWizardModel) parameterRows() []wizardParamRow {
 	var rows []wizardParamRow
 	if m.runPing {
 		rows = append(rows,
-			wizardParamRow{"ping_count", "Ping / packet count", strconv.Itoa(m.bundle.Check.RDMAPing.Count), false, false},
-			wizardParamRow{"ping_payload", "Ping / payload bytes (auto allowed)", autoIntLabel(m.bundle.Check.RDMAPing.PayloadSize, m.bundle.Check.RDMAPing.PayloadAuto), false, false},
-			wizardParamRow{"ping_timeout", "Ping / timeout seconds", strconv.Itoa(m.bundle.Check.RDMAPing.Timeout), false, false})
+			wizardParamRow{"ping_count", "Ping / packet count", strconv.Itoa(m.bundle.Check.RDMAPing.Count), false, false, false},
+			wizardParamRow{"ping_payload", "Ping / payload bytes (auto allowed)", autoIntLabel(m.bundle.Check.RDMAPing.PayloadSize, m.bundle.Check.RDMAPing.PayloadAuto), false, false, false},
+			wizardParamRow{"ping_timeout", "Ping / timeout seconds", strconv.Itoa(m.bundle.Check.RDMAPing.Timeout), false, false, false})
 	}
 	if m.runBandwidth {
 		rows = append(rows,
-			wizardParamRow{"bw_verbs", "Bandwidth / Verbs", boolLabel(m.verbs), true, false},
-			wizardParamRow{"bw_cm", "Bandwidth / RDMA-CM", boolLabel(m.rdmaCM), true, false},
-			wizardParamRow{"bw_run_mode", "Bandwidth / run mode", bandwidthRunModeLabel(m.bundle.Check.Bandwidth), false, true})
+			wizardParamRow{"bw_verbs", "Bandwidth / Verbs", boolLabel(m.verbs), true, false, false},
+			wizardParamRow{"bw_cm", "Bandwidth / RDMA-CM", boolLabel(m.rdmaCM), true, false, false},
+			wizardParamRow{"bw_run_mode", "Bandwidth / run mode", bandwidthRunModeLabel(m.bundle.Check.Bandwidth), false, true, false})
 		if m.bundle.Check.Bandwidth.RunByDuration {
-			rows = append(rows, wizardParamRow{"bw_duration", "Bandwidth / duration seconds", strconv.Itoa(m.bundle.Check.Bandwidth.Duration), false, false})
+			rows = append(rows, wizardParamRow{"bw_duration", "Bandwidth / duration seconds", strconv.Itoa(m.bundle.Check.Bandwidth.Duration), false, false, false})
 		} else {
-			rows = append(rows, wizardParamRow{"bw_iterations", "Bandwidth / iterations", strconv.Itoa(m.bundle.Check.Bandwidth.Iterations), false, false})
+			rows = append(rows, wizardParamRow{"bw_iterations", "Bandwidth / iterations", strconv.Itoa(m.bundle.Check.Bandwidth.Iterations), false, false, false})
 		}
 		rows = append(rows,
-			wizardParamRow{"bw_size", "Bandwidth / message bytes", strconv.Itoa(m.bundle.Check.Bandwidth.MessageSize), false, false},
-			wizardParamRow{"bw_qps", "Bandwidth / QPs (0=perftest default)", strconv.Itoa(m.bundle.Check.Bandwidth.BandwidthQPs), false, false},
-			wizardParamRow{"bw_gid", "Bandwidth / Verbs GID index", autoIntLabel(m.bundle.Check.Bandwidth.GIDIndex, m.bundle.Check.Bandwidth.GIDIndexAuto), false, false},
-			wizardParamRow{"bw_parallel", "Bandwidth / parallel batches", boolLabel(m.bundle.Check.Bandwidth.Parallel), true, false},
-			wizardParamRow{"bw_port", "Bandwidth / base port", strconv.Itoa(m.bundle.Check.Bandwidth.BasePort), false, false},
-			wizardParamRow{"bw_memory", "Bandwidth / memory backend", bandwidthMemoryLabel(m.bundle.Check.Bandwidth), false, true},
-			wizardParamRow{"bw_threshold", "Bandwidth / threshold mode", m.bundle.Check.Bandwidth.MinGBitsMode(), false, true})
+			wizardParamRow{"bw_size", "Bandwidth / message bytes", strconv.Itoa(m.bundle.Check.Bandwidth.MessageSize), false, false, false},
+			wizardParamRow{"bw_qps", "Bandwidth / QPs (0=perftest default)", strconv.Itoa(m.bundle.Check.Bandwidth.BandwidthQPs), false, false, false},
+			wizardParamRow{"bw_gid", "Bandwidth / Verbs GID index", autoIntLabel(m.bundle.Check.Bandwidth.GIDIndex, m.bundle.Check.Bandwidth.GIDIndexAuto), false, false, false},
+			wizardParamRow{"bw_parallel", "Bandwidth / parallel batches", boolLabel(m.bundle.Check.Bandwidth.Parallel), true, false, false},
+			wizardParamRow{"bw_port", "Bandwidth / base port", strconv.Itoa(m.bundle.Check.Bandwidth.BasePort), false, false, false},
+			wizardParamRow{"bw_memory", "Bandwidth / memory backend", bandwidthMemoryLabel(m.bundle.Check.Bandwidth), false, true, false},
+			wizardParamRow{"bw_threshold", "Bandwidth / threshold mode", m.bundle.Check.Bandwidth.MinGBitsMode(), false, true, false})
 		if m.bundle.Check.Bandwidth.MinGBitsMode() == "manual" {
-			rows = append(rows, wizardParamRow{"bw_min_gbits", "Bandwidth / minimum Gbps", strconv.FormatFloat(m.bundle.Check.Bandwidth.MinGBits, 'f', -1, 64), false, false})
+			rows = append(rows, wizardParamRow{"bw_min_gbits", "Bandwidth / minimum Gbps", strconv.FormatFloat(m.bundle.Check.Bandwidth.MinGBits, 'f', -1, 64), false, false, false})
 		}
 	}
 	if m.runXCCL {
@@ -342,73 +345,91 @@ func (m checkWizardModel) parameterRows() []wizardParamRow {
 			scope = "multi_host"
 			if p900 {
 				rows = append(rows,
-					wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false},
-					wizardParamRow{"xccl_xpu_ordering", "XCCL / XPU ordering", xcclXPUOrderingLabel(m.bundle.Check.XCCL), false, true})
+					wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false, false},
+					wizardParamRow{"xccl_xpu_ordering", "XCCL / XPU ordering", xcclXPUOrderingLabel(m.bundle.Check.XCCL), false, true, false})
 			} else {
 				rows = append(rows,
-					wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false},
-					wizardParamRow{"xccl_layout", "XCCL / multi-host layout", normalizedXCCLLayout(m.bundle.Check.XCCL.Layout), false, true},
-					wizardParamRow{"xccl_xpu_ordering", "XCCL / XPU ordering", xcclXPUOrderingLabel(m.bundle.Check.XCCL), false, true})
+					wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false, false},
+					wizardParamRow{"xccl_layout", "XCCL / multi-host layout", normalizedXCCLLayout(m.bundle.Check.XCCL.Layout), false, true, false},
+					wizardParamRow{"xccl_xpu_ordering", "XCCL / XPU ordering", xcclXPUOrderingLabel(m.bundle.Check.XCCL), false, true, false})
 			}
 		} else {
-			rows = append(rows, wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false})
+			rows = append(rows, wizardParamRow{"xccl_scope", "XCCL / execution scope", scope, false, false, false})
 		}
 		if p900 {
 			// The P900 preset runs one mpirun per case and never judges
-			// bandwidth, so the P800-only rows would only mislead.
+			// bandwidth, so the P800-only rows would only mislead. Values that
+			// check.xccl.environment already pins are shown read-only so the
+			// wizard cannot contradict the bundle.
+			cfg := m.bundle.Check.XCCL
+			useSwitch, useSwitchPinned := xcclP900EnvironmentValue(cfg, "BKCL_USE_SWITCH")
+			timeout, timeoutPinned := xcclP900EnvironmentValue(cfg, "BKCL_TIMEOUT")
+			xdr, xdrPinned := xcclP900EnvironmentValue(cfg, "BKCL_ENABLE_XDR")
+			useSwitchRow := wizardParamRow{"xccl_use_switch", "XCCL / use switch (-=0,1,2,3)", valueOrDefault(cfg.UseSwitch, "0,1,2,3"), false, false, false}
+			if useSwitchPinned {
+				useSwitchRow = wizardParamRow{"xccl_use_switch", "XCCL / use switch (bundle environment)", useSwitch, false, false, true}
+			}
+			timeoutRow := wizardParamRow{"xccl_timeout", "XCCL / timeout seconds", strconv.Itoa(cfg.Timeout), false, false, false}
+			if timeoutPinned {
+				timeoutRow = wizardParamRow{"xccl_timeout", "XCCL / timeout seconds (bundle environment)", timeout, false, false, true}
+			}
+			xdrRow := wizardParamRow{"xccl_xdr", "XCCL / XDR", boolLabel(boolPointerValue(cfg.EnableXDR)), true, false, false}
+			if xdrPinned {
+				xdrRow = wizardParamRow{"xccl_xdr", "XCCL / XDR (bundle environment)", boolLabel(xdr == "1"), false, false, true}
+			}
 			rows = append(rows,
-				wizardParamRow{"xccl_operators", "XCCL / operators (all or list)", valueOrDefault(m.bundle.Check.XCCL.Operators, "all_to_all"), false, false},
-				wizardParamRow{"xccl_ranks_list", "XCCL / ranks list (-=discovered)", valueOrDash(m.bundle.Check.XCCL.RanksList), false, false},
-				wizardParamRow{"xccl_use_switch", "XCCL / use switch (-=0,1,2,3)", valueOrDefault(m.bundle.Check.XCCL.UseSwitch, "0,1,2,3"), false, false},
-				wizardParamRow{"xccl_min", "XCCL / minimum bytes", m.bundle.Check.XCCL.MinBytes, false, false},
-				wizardParamRow{"xccl_max", "XCCL / maximum bytes", m.bundle.Check.XCCL.MaxBytes, false, false},
-				wizardParamRow{"xccl_step", "XCCL / size step factor", strconv.Itoa(m.bundle.Check.XCCL.StepFactor), false, false},
-				wizardParamRow{"xccl_warmup", "XCCL / warmup iterations", strconv.Itoa(m.bundle.Check.XCCL.WarmupIterations), false, false},
-				wizardParamRow{"xccl_iters", "XCCL / iterations", strconv.Itoa(m.bundle.Check.XCCL.Iterations), false, false},
-				wizardParamRow{"xccl_dtype", "XCCL / data type (-=omit -d)", valueOrDash(m.bundle.Check.XCCL.DataType), false, false},
-				wizardParamRow{"xccl_timeout", "XCCL / timeout seconds", strconv.Itoa(m.bundle.Check.XCCL.Timeout), false, false},
-				wizardParamRow{"xccl_xdr", "XCCL / XDR", boolLabel(boolPointerValue(m.bundle.Check.XCCL.EnableXDR)), true, false},
-				wizardParamRow{"xccl_supernode", "XCCL / supernode profile (P900 requires true)", boolLabel(m.bundle.Check.XCCL.Supernode), false, false},
-				wizardParamRow{"xccl_socket", "XCCL / BKCL socket interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.SocketInterface), false, false},
-				wizardParamRow{"xccl_mpi_interface", "XCCL / MPI interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.MPIInterface), false, false})
+				wizardParamRow{"xccl_operators", "XCCL / operators (all or list)", valueOrDefault(cfg.Operators, "all_to_all"), false, false, false},
+				wizardParamRow{"xccl_ranks_list", "XCCL / ranks list (-=discovered)", valueOrDash(cfg.RanksList), false, false, false},
+				useSwitchRow,
+				wizardParamRow{"xccl_min", "XCCL / minimum bytes", cfg.MinBytes, false, false, false},
+				wizardParamRow{"xccl_max", "XCCL / maximum bytes", cfg.MaxBytes, false, false, false},
+				wizardParamRow{"xccl_step", "XCCL / size step factor", strconv.Itoa(cfg.StepFactor), false, false, false},
+				wizardParamRow{"xccl_warmup", "XCCL / warmup iterations", strconv.Itoa(cfg.WarmupIterations), false, false, false},
+				wizardParamRow{"xccl_iters", "XCCL / iterations", strconv.Itoa(cfg.Iterations), false, false, false},
+				wizardParamRow{"xccl_dtype", "XCCL / data type (-=omit -d)", valueOrDash(cfg.DataType), false, false, false},
+				timeoutRow,
+				xdrRow,
+				wizardParamRow{"xccl_supernode", "XCCL / supernode profile (P900 requires true)", boolLabel(cfg.Supernode), false, false, true},
+				wizardParamRow{"xccl_socket", "XCCL / BKCL socket interface (-=mgmt)", valueOrDash(cfg.SocketInterface), false, false, false},
+				wizardParamRow{"xccl_mpi_interface", "XCCL / MPI interface (-=mgmt)", valueOrDash(cfg.MPIInterface), false, false, false})
 			if multiHost {
-				rows = append(rows, wizardParamRow{"xccl_validate_topology", "XCCL / cross-host topology validation", boolLabel(m.bundle.Check.XCCL.TopologyValidationEnabled()), true, false})
+				rows = append(rows, wizardParamRow{"xccl_validate_topology", "XCCL / cross-host topology validation", boolLabel(cfg.TopologyValidationEnabled()), true, false, false})
 			}
 			return rows
 		}
 		evaluationValue := xcclWizardEvaluationLabel(m.bundle.Check.XCCL, multiHost)
 		evaluationCycle := multiHost
 		rows = append(rows,
-			wizardParamRow{"xccl_ranks", "XCCL / MPI ranks (0=auto)", strconv.Itoa(m.bundle.Check.XCCL.Ranks), false, false},
-			wizardParamRow{"xccl_evaluation", "XCCL / evaluation mode", evaluationValue, false, evaluationCycle})
+			wizardParamRow{"xccl_ranks", "XCCL / MPI ranks (0=auto)", strconv.Itoa(m.bundle.Check.XCCL.Ranks), false, false, false},
+			wizardParamRow{"xccl_evaluation", "XCCL / evaluation mode", evaluationValue, false, evaluationCycle, false})
 		if multiHost {
 			if normalizedXCCLLayout(m.bundle.Check.XCCL.Layout) == "full_ring" && normalizedXCCLEvaluationMode(m.bundle.Check.XCCL.EvaluationMode) == "auto" {
-				rows = append(rows, wizardParamRow{"xccl_machine", "XCCL / full-ring machine class", xcclMachineClassLabel(m.bundle.Check.XCCL.MachineClass), false, true})
+				rows = append(rows, wizardParamRow{"xccl_machine", "XCCL / full-ring machine class", xcclMachineClassLabel(m.bundle.Check.XCCL.MachineClass), false, true, false})
 			}
 			if normalizedXCCLLayout(m.bundle.Check.XCCL.Layout) == "same_index" {
 				rows = append(rows,
-					wizardParamRow{"xccl_split_step", "XCCL / same-index split step", strconv.Itoa(m.bundle.Check.XCCL.SplitStep), false, false},
-					wizardParamRow{"xccl_split_op", "XCCL / same-index split operation", strconv.Itoa(m.bundle.Check.XCCL.SplitOperation), false, false})
+					wizardParamRow{"xccl_split_step", "XCCL / same-index split step", strconv.Itoa(m.bundle.Check.XCCL.SplitStep), false, false, false},
+					wizardParamRow{"xccl_split_op", "XCCL / same-index split operation", strconv.Itoa(m.bundle.Check.XCCL.SplitOperation), false, false, false})
 			}
 		}
 		if normalizedXCCLEvaluationMode(m.bundle.Check.XCCL.EvaluationMode) == "manual" {
-			rows = append(rows, wizardParamRow{"xccl_min_bus", "XCCL / manual minimum bus BW GB/s", strconv.FormatFloat(m.bundle.Check.XCCL.MinBusBandwidthGBs, 'f', -1, 64), false, false})
+			rows = append(rows, wizardParamRow{"xccl_min_bus", "XCCL / manual minimum bus BW GB/s", strconv.FormatFloat(m.bundle.Check.XCCL.MinBusBandwidthGBs, 'f', -1, 64), false, false, false})
 		}
 		rows = append(rows,
-			wizardParamRow{"xccl_test", "XCCL / collective", m.bundle.Check.XCCL.Test, false, true},
-			wizardParamRow{"xccl_min", "XCCL / minimum bytes", m.bundle.Check.XCCL.MinBytes, false, false},
-			wizardParamRow{"xccl_max", "XCCL / maximum bytes", m.bundle.Check.XCCL.MaxBytes, false, false},
-			wizardParamRow{"xccl_step", "XCCL / size step factor", strconv.Itoa(m.bundle.Check.XCCL.StepFactor), false, false},
-			wizardParamRow{"xccl_warmup", "XCCL / warmup iterations", strconv.Itoa(m.bundle.Check.XCCL.WarmupIterations), false, false},
-			wizardParamRow{"xccl_iters", "XCCL / iterations", strconv.Itoa(m.bundle.Check.XCCL.Iterations), false, false},
-			wizardParamRow{"xccl_dtype", "XCCL / data type", m.bundle.Check.XCCL.DataType, false, false},
-			wizardParamRow{"xccl_timeout", "XCCL / timeout seconds", strconv.Itoa(m.bundle.Check.XCCL.Timeout), false, false},
-			wizardParamRow{"xccl_xdr", "XCCL / XDR", boolLabel(boolPointerValue(m.bundle.Check.XCCL.EnableXDR)), true, false},
-			wizardParamRow{"xccl_supernode", "XCCL / supernode profile", boolLabel(m.bundle.Check.XCCL.Supernode), true, false},
-			wizardParamRow{"xccl_socket", "XCCL / BKCL socket interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.SocketInterface), false, false},
-			wizardParamRow{"xccl_mpi_interface", "XCCL / MPI interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.MPIInterface), false, false})
+			wizardParamRow{"xccl_test", "XCCL / collective", m.bundle.Check.XCCL.Test, false, true, false},
+			wizardParamRow{"xccl_min", "XCCL / minimum bytes", m.bundle.Check.XCCL.MinBytes, false, false, false},
+			wizardParamRow{"xccl_max", "XCCL / maximum bytes", m.bundle.Check.XCCL.MaxBytes, false, false, false},
+			wizardParamRow{"xccl_step", "XCCL / size step factor", strconv.Itoa(m.bundle.Check.XCCL.StepFactor), false, false, false},
+			wizardParamRow{"xccl_warmup", "XCCL / warmup iterations", strconv.Itoa(m.bundle.Check.XCCL.WarmupIterations), false, false, false},
+			wizardParamRow{"xccl_iters", "XCCL / iterations", strconv.Itoa(m.bundle.Check.XCCL.Iterations), false, false, false},
+			wizardParamRow{"xccl_dtype", "XCCL / data type", m.bundle.Check.XCCL.DataType, false, false, false},
+			wizardParamRow{"xccl_timeout", "XCCL / timeout seconds", strconv.Itoa(m.bundle.Check.XCCL.Timeout), false, false, false},
+			wizardParamRow{"xccl_xdr", "XCCL / XDR", boolLabel(boolPointerValue(m.bundle.Check.XCCL.EnableXDR)), true, false, false},
+			wizardParamRow{"xccl_supernode", "XCCL / supernode profile", boolLabel(m.bundle.Check.XCCL.Supernode), true, false, false},
+			wizardParamRow{"xccl_socket", "XCCL / BKCL socket interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.SocketInterface), false, false, false},
+			wizardParamRow{"xccl_mpi_interface", "XCCL / MPI interface (-=mgmt)", valueOrDash(m.bundle.Check.XCCL.MPIInterface), false, false, false})
 		if multiHost {
-			rows = append(rows, wizardParamRow{"xccl_validate_topology", "XCCL / cross-host topology validation", boolLabel(m.bundle.Check.XCCL.TopologyValidationEnabled()), true, false})
+			rows = append(rows, wizardParamRow{"xccl_validate_topology", "XCCL / cross-host topology validation", boolLabel(m.bundle.Check.XCCL.TopologyValidationEnabled()), true, false, false})
 		}
 	}
 	return rows
@@ -453,7 +474,7 @@ func (m checkWizardModel) environmentRows() []wizardParamRow {
 	sort.Strings(keys)
 	rows := make([]wizardParamRow, 0, len(keys))
 	for _, key := range keys {
-		rows = append(rows, wizardParamRow{"env_" + key, key, env[key], false, false})
+		rows = append(rows, wizardParamRow{"env_" + key, key, env[key], false, false, false})
 	}
 	return rows
 }
@@ -582,7 +603,7 @@ func (m *checkWizardModel) toggleCurrent() {
 		}
 	case checkWizardPageParameters:
 		rows := m.parameterRows()
-		if m.cursor >= len(rows) {
+		if m.cursor >= len(rows) || rows[m.cursor].readOnly {
 			return
 		}
 		switch rows[m.cursor].key {
@@ -613,6 +634,9 @@ func (m *checkWizardModel) adjustCurrent(delta int) {
 		return
 	}
 	row := rows[m.cursor]
+	if row.readOnly {
+		return
+	}
 	if row.toggle {
 		m.toggleCurrent()
 		return
@@ -677,7 +701,7 @@ func (m *checkWizardModel) adjustCurrent(delta int) {
 
 func (m checkWizardModel) currentParamEditable() bool {
 	rows := m.parameterRows()
-	return m.cursor < len(rows) && !rows[m.cursor].toggle && !rows[m.cursor].cycle
+	return m.cursor < len(rows) && !rows[m.cursor].toggle && !rows[m.cursor].cycle && !rows[m.cursor].readOnly
 }
 
 func (m *checkWizardModel) startEditor() {

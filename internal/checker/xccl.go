@@ -432,10 +432,12 @@ func validateXCCLConfigForPreset(cfg spec.CheckXCCLConfig, preset xcclPreset) er
 		"BKCL_SWITCH_TOPO": true, "BKCL_RDMA_VERBS": true,
 	}
 	if p900 {
-		// Both are resolved by the preset itself: the switch width comes from
-		// the per-host BMC FRU, and the switch subset from use_switch.
-		protected["BKCL_SWITCH_10BIT"] = true
-		protected["BKCL_USE_SWITCH"] = true
+		// Only values resolved per host or per run stay managed on P900; every
+		// constant tuning value belongs in check.xccl.environment.
+		protected = map[string]bool{}
+		for _, key := range xcclP900ManagedEnvironment {
+			protected[key] = true
+		}
 	}
 	for key, value := range cfg.Environment {
 		if !validEnvironmentName(key) {
@@ -446,6 +448,11 @@ func validateXCCLConfigForPreset(cfg spec.CheckXCCLConfig, preset xcclPreset) er
 		}
 		if strings.ContainsAny(value, "\x00\r\n") {
 			return fmt.Errorf("bundle check.xccl.environment %s contains a newline or NUL byte", key)
+		}
+	}
+	if p900 {
+		if missing := xcclP900MissingEnvironment(cfg); len(missing) > 0 {
+			return fmt.Errorf("bundle check.xccl.environment is missing P900 variable(s) %s; the P900 preset injects only per-host detected values, so the switch-fabric tuning must be written in the bundle", strings.Join(missing, ", "))
 		}
 	}
 	return nil
@@ -1323,7 +1330,9 @@ func xcclManagedRankEnvironmentForPreset(cfg spec.CheckXCCLConfig, plan xcclTarg
 			env["BKCL_USE_XDR_COPY"] = "1"
 		}
 	}
-	if cfg.Supernode {
+	if cfg.Supernode && !p900 {
+		// P900 keeps this tuning in check.xccl.environment so operators can see
+		// every exported constant in one place.
 		env["BKCL_SWITCH_TOPO"] = "1"
 		env["BKCL_RDMA_VERBS"] = "1"
 		if !multiHost {
@@ -1334,7 +1343,7 @@ func xcclManagedRankEnvironmentForPreset(cfg spec.CheckXCCLConfig, plan xcclTarg
 		if key == "BCCL_UNIX_SOCKET_PATH" || key == "BCCL_ERROR_FILE" {
 			continue
 		}
-		if !multiHost {
+		if !p900 && !multiHost {
 			if _, multiHostOnly := multiHostDefaults[key]; multiHostOnly {
 				continue
 			}
@@ -1349,11 +1358,13 @@ func xcclManagedRankEnvironmentForPreset(cfg spec.CheckXCCLConfig, plan xcclTarg
 		if plan.Switch10Bit != "" {
 			env["BKCL_SWITCH_10BIT"] = plan.Switch10Bit
 		}
-		if useSwitch, err := xcclP900UseSwitch(cfg); err == nil {
-			env["BKCL_USE_SWITCH"] = useSwitch
-		}
 		if plan.FISocketsIface != "" {
 			env["FI_SOCKETS_IFACE"] = plan.FISocketsIface
+		}
+		if _, pinned := xcclP900EnvironmentValue(cfg, "BKCL_USE_SWITCH"); !pinned {
+			if useSwitch, err := xcclP900UseSwitch(cfg); err == nil {
+				env["BKCL_USE_SWITCH"] = useSwitch
+			}
 		}
 	}
 	return env
