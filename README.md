@@ -20,7 +20,7 @@
 | `ubuntu22.04-x86_64` | Ubuntu 22.04 | `apt` | `netplan` | `examples/bundle.ubuntu22.sample.json` |
 | `kylin10sp3-x86_64` | Kylin V10 SP3 | `yum` | `auto`，运行时在 NetworkManager 和 legacy network 间选择 | `examples/bundle.kylin10sp3.sample.json` |
 
-工具提供四个子命令：
+工具提供六个子命令：
 
 | 子命令 | 用途 | 是否修改系统 |
 | --- | --- | --- |
@@ -29,8 +29,9 @@
 | `apply` | 按 stage 执行初始化 | 是，需要 `root` |
 | `discover` | 在本机或通过 SSH 自动发现管理网和 RDMA 网络信息，并写回规划表 | 是，修改规划表文件，不修改目标机系统配置 |
 | `check` | 执行 RDMA 带宽、大包 ping，以及可选的单机/多机 XCCL 集合通信检查 | 标准 bandwidth/ping 只产生测试流量；XCCL 会创建并在结束时清理临时运行时、临时 SSH key 和本轮授权行 |
+| `prune-backups` | 清理 `defaults.backup_root` 下最旧的备份集，只保留最新的 `--keep` 份 | 是，只删除 envinit 自己生成的备份目录；`--dry-run` 只列出 |
 
-推荐阅读顺序：第一次交付先看第 2～4 节完成下载和规划，再看第 5～7 节理解 apply 和配置字段，最后按第 8 节执行 discover/check；遇到报错先查第 9 节。所有命令都可以使用 `--help` 查看当前二进制实际支持的参数。
+推荐阅读顺序：第一次交付先看第 2～4 节完成下载和规划，再看第 5～7 节理解 apply 和配置字段，最后按第 8 节执行 discover/check；遇到报错先查第 9 节。所有命令都可以使用 `--help` 查看当前二进制实际支持的参数；`--help` 属于成功请求，退出码为 `0`，完整退出码见 [4.7 退出码](#47-退出码)。顶层用法文本由各子命令的真实参数集合自动生成，不会与实际参数脱节。
 
 ## 2. 文件放置
 
@@ -240,10 +241,12 @@ cd /mnt/usb/env_tool
 | `--bundle <path>` | 必需 | bundle JSON |
 | `--host <id>` | 自动匹配本机 | 可写 `hostname` 或 `mgmt_ip`；旧表兼容 `host_id`，现场建议显式指定 |
 | `--sheet <name>` | 第一张表 | XLSX 工作表名 |
-| `--stages <list>` | `all` | 只预览指定 stage，支持逗号或空格分隔 |
+| `--stages <list>` | `all` | 只预览指定 stage；分隔符统一为逗号、分号、竖线或空白；留空会直接报错，不再静默按 `all` 处理 |
 | `--plain` | `false` | 输出纯文本，不打开 Plan Preview TUI |
 
 不传 `--host` 时工具会尝试根据当前 hostname、IP 或本机 MAC 自动匹配。现场首次操作建议显式传入 `--host`。`plan` 本身不会修改 hostname，只会显示 apply 将执行的 `hostnamectl set-hostname` 动作；真正修改发生在 `apply`。
+
+bundle 路径约定：物料**源**写成相对路径（例如 `data/hca/...`、`data/rpm-repo`），相对当前执行目录解析；落盘**目标**写成被配置机器上的绝对路径（例如 `artifacts.work_dir = /opt/kunlun`、`offline_repo.copy_to = /opt/kunlun-rpm-repo`）。`plan` 与 `apply` 使用同一套解析规则，因此预览里看到的就是正式执行会做的事。
 
 ### 4.3 执行初始化
 
@@ -259,9 +262,11 @@ sudo ./env_init apply \
 默认顺序固定为：
 
 ```text
-software -> ofed -> network -> xre -> xdr -> firmware
+hostname -> software -> ofed -> network -> xre -> xdr -> firmware
 -> container -> mlxconfig -> sysctl -> kernel -> post
 ```
+
+`hostname` 是独立 stage：只有显式传入 `--host`、且当前 hostname 与规划不一致时才会执行 `hostnamectl set-hostname`（系统没有 `hostnamectl` 时改写 `/etc/hostname` 并执行 `hostname`），然后再进入后续 stage。它受 stage 进度和超时保护，可以单独重跑（`--stages hostname`），也可以在预览里单独查看。
 
 仓库也提供了分两段执行脚本：
 
@@ -280,9 +285,11 @@ sudo ./env_init apply \
   --stages network sysctl kernel
 ```
 
-`post` 默认会询问是否执行 `ipmitool power soft`。非交互环境无法确认时会跳过关机。
+`post` 的电源动作默认需要人工确认：只要显式配置了 `post_power_action.action`，`confirm` 就默认为 `true`，必须在 `/dev/tty` 上输入完整的 `yes`。没有可用终端又必须确认时，工具会直接报错并以退出码 `4` 结束，而不是静默跳过电源动作；无人值守场景请显式加 `--confirm-all`。电源动作是否执行只以 BMC 的真实电源状态为准；`cycle`（含别名 `power_cycle`、`reboot`）是硬 BMC 电源循环，会在日志中明确标注。完整规则见 [7.9](#79-post_packagespost_tasks-和-post_power_action)。
 
 `apply` 必须在交互式 TTY 中运行。不要使用不分配 TTY 的 SSH 远程命令或批处理方式直接执行初始化；工具会在启动阶段拒绝这类运行方式，避免 MST 设备确认、网卡绑定确认等高风险步骤在无人确认时继续执行。
+
+网络改动的安全网见 [5.10 网络自动回滚与延迟生效](#510-网络自动回滚与延迟生效)：默认 `apply_network_immediately=false`（只落文件、延迟生效）；显式打开立即生效时，会在动网络之前先启动一个独立的自动回滚定时任务。
 
 ### 4.4 发现并补齐 check 网络信息
 
@@ -330,6 +337,45 @@ sudo ./env_init check \
 
 `bandwidth` 和 `rdma-ping` 至少需要两台机器；`xccl` 支持单机 smoke test。完整的总体流程、参数优先级、拓扑映射、交叉矩阵、计数器判定和 XCCL 临时运行时原理见第 8 节。
 
+### 4.6 清理备份：prune-backups
+
+apply 每次覆盖既有文件都会在 `defaults.backup_root`（默认 `/var/lib/envinit/backups`）下生成一个带时间戳的备份集。备份只保留最近 5 份，其余由 `prune-backups` 清理：
+
+```bash
+# 只列出将被删除的备份集
+sudo ./env_init prune-backups --bundle planning/bundle.json --dry-run
+
+# 保留最新 3 份
+sudo ./env_init prune-backups --bundle planning/bundle.json --keep 3
+```
+
+| 参数 | 必需/默认 | 说明 |
+| --- | --- | --- |
+| `--bundle <path>` | 必需 | 只用于读取 `defaults.backup_root` |
+| `--keep <n>` | `5` | 保留最新的 n 份备份集，必须 `>= 1` |
+| `--dry-run` | `false` | 只列出将被删除的备份集，不删除 |
+
+`prune-backups` 只删除 envinit 自己生成的备份集目录，不触碰活动配置文件；非 dry-run 需要 root。
+
+### 4.7 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 成功，包括 `--help` 和 `--version` |
+| `1` | 某个 stage 或检查项失败 |
+| `2` | 配置错误（参数、bundle、inventory、规划表校验） |
+| `3` | 用户取消或被信号中断 |
+| `4` | 需要人工介入（例如必须确认的电源动作没有可用终端，或电源动作失败后需要人工确认） |
+
+`--stages` 与 `--check-stage` 的分隔符统一为逗号、分号、竖线和空白；传空值会直接报配置错误（退出码 `2`），不会静默按“全部”执行。
+
+### 4.8 config 的老清单迁移与显式模板
+
+`env_init config` 打开规划编辑器时新增两条规则：
+
+- **老格式迁移**：保存会把使用 `host_id` 的老 inventory 迁移为新格式，网卡名会重命名、部分自动推导字段会消失。非交互保存必须显式加 `--migrate-legacy`，否则报错并列出将要发生的改动；交互模式会先逐项确认。
+- **显式模板不会被静默忽略**：目标文件已存在、又显式传了 `--bundle-template`/`--inventory-template` 时，非交互模式必须加 `--replace` 明确替换（原文件会保留备份），否则直接报错；`--check-only` 只读模式下会明确提示“沿用旧文件，未使用模板”。
+
 ## 5. apply 具体执行内容
 
 ### 5.1 执行规则
@@ -337,11 +383,11 @@ sudo ./env_init check \
 `apply` 会先读取 `bundle.json` 和规划表，匹配当前机器，再按固定顺序执行所选 stage：
 
 ```text
-software -> ofed -> network -> xre -> xdr -> firmware
+hostname -> software -> ofed -> network -> xre -> xdr -> firmware
 -> container -> mlxconfig -> sysctl -> kernel -> post
 ```
 
-使用 `--host node1` 显式指定机器时，工具会把规划表中的 `hostname` 作为准确信息。如果当前 hostname 不一致，会先执行：
+使用 `--host node1` 显式指定机器时，工具会把规划表中的 `hostname` 作为准确信息。如果当前 hostname 不一致，会先在 `hostname` stage 执行：
 
 ```bash
 hostnamectl set-hostname node1
@@ -367,9 +413,11 @@ sudo ./env_init apply \
 | `--bundle <path>` | 必需 | bundle JSON |
 | `--host <id>` | 自动匹配本机 | 可写 `hostname` 或 `mgmt_ip`；旧表兼容 `host_id`，现场建议显式指定，避免选错行 |
 | `--sheet <name>` | 第一张表 | XLSX 工作表名 |
-| `--stages <list>` | `all` | 执行全部或指定 stage，支持逗号或空格分隔；`udev` 是单独修复持久化网卡命名规则的 stage |
-| `--restart` | `false` | 仅可和 `--stages all` 使用；重建全流程 checkpoint 并从 `software` 重新检查；不会删除尚未验证的安装、固件或电源操作记录 |
-| `--root <path>` | `/` | 测试用的文件系统根前缀；正式交付不要设置，否则写入位置不是真实宿主机根目录 |
+| `--stages <list>` | `all` | 执行全部或指定 stage；分隔符统一为逗号、分号、竖线或空白，留空报错；`udev` 是单独修复持久化网卡命名规则的 stage |
+| `--restart` | `false` | 仅可和 `--stages all` 使用；清空全流程 checkpoint **和** `/var/lib/envinit/operations/` 下的操作记录，然后从 `hostname` 重新检查 |
+| `--rerun-recorded` | `false` | 忽略此前已成功的操作记录（厂商安装、固件、自定义命令、电源动作），重新执行这些操作 |
+| `--abandon-network-change` | `false` | 放弃一次未完成的网络改动：恢复被挂起的文件并清除标记，使新的配置可以继续应用 |
+| `--confirm-all` | `false` | 对所有确认提示（当前只有电源动作）自动回答 yes，用于无人值守；没有它且没有可用终端时会以退出码 `4` 报错 |
 
 #### 5.1.2 失败断点续跑
 
@@ -395,7 +443,17 @@ resume: skip completed stage xre
 ==> stage: xdr
 ```
 
-状态文件包含 host、解析后配置的 SHA256、已完成 stages、当前 stage、最后错误和更新时间，权限为 `0600`。bundle、inventory 解析结果、目标 host 或状态版本变化时，旧进度会自动失效，并从 `software` 重新检查，避免在配置已经改变后错误跳过操作。厂商安装、固件和电源操作使用独立的恢复记录；状态不明时即使使用 `--restart` 也会停止，不能把未知结果当成成功或直接重放。
+状态文件包含 host、解析后配置的 SHA256、已完成 stages、当前 stage、最后错误和更新时间，权限为 `0600`，所在目录权限为 `0700`。bundle、inventory 解析结果、目标 host 或状态版本变化时，旧进度会自动失效，并从 `hostname` 重新检查，避免在配置已经改变后错误跳过操作。
+
+厂商安装（`ofed`/`xre`/`xdr`/`firmware`）、`post` 自定义命令和电源动作使用独立的操作记录，判定规则只有一条：**安装命令的退出码**，`stage_checks` 只写日志、不参与判定。
+
+| 上一次结果 | 本次行为 |
+| --- | --- |
+| 成功 | 跳过，并打印手工安装提示、`--rerun-recorded` 提示和记录文件的完整路径 |
+| 失败 | 重新执行，并打印上次错误和本次是第几次尝试 |
+| 被中断或状态未知（例如进程被强杀后残留 `running`） | 重新执行 |
+
+工具不做版本升级检测：材料或指纹变化时按新指纹重新记录，但不会因为“装过了更高版本”而阻止重跑。`--restart` 会连同 `/var/lib/envinit/operations/` 一起清空；只想重做某一个已成功的操作时使用 `--rerun-recorded`，不要手工编辑记录文件。
 
 需要主动从头完整重跑时使用：
 
@@ -407,12 +465,15 @@ sudo ./env_init apply \
   --restart
 ```
 
-显式指定部分 stage，例如 `--stages network sysctl`，表示人工强制执行这些 stage：不会读取、跳过或改写全流程 checkpoint。`plan` 也不会读取或修改 apply 进度，始终展示所选 stage 的完整动作。
+显式指定部分 stage，例如 `--stages network sysctl`，表示人工强制执行这些 stage：不会读取、跳过或改写全流程 checkpoint。`plan` 也不会读取或修改 apply 进度，始终展示所选 stage 的完整动作。部分 stage 模式会完全跳过网卡绑定复核和 `rdma.service` 重启，避免在不完整的流程里改动网卡命名。
+
+电源动作另有规则：`cycle`、`reset`、`status` 成功后永不自动重复，失败或被中断后必须人工确认才允许再次执行（退出码 `4`）；`soft`/`off`/`on` 以 BMC 实际电源状态为准，已经处于目标状态就不再执行。确认安全后加 `--rerun-recorded` 重跑。
 
 ### 5.2 Stage 总览
 
 | Stage | 主要操作 | 作用 | 典型写入位置或命令 |
 | --- | --- | --- | --- |
+| `hostname` | 按规划表修正主机名 | 让机器身份与规划一致，避免后续按 hostname 匹配出错 | `hostnamectl set-hostname <hostname>` |
 | `software` | 复制离线软件源、配置 apt/yum 源、安装依赖包 | 在无外网环境中准备后续编译和安装需要的软件 | `/opt/kunlun-apt-repo`、`/opt/kunlun-rpm-repo`、`apt-get install`、`yum install` |
 | `ofed` | 安装 MLNX_OFED 或 DOCA OFED | 安装 RDMA 网卡驱动和用户态工具，使 400G 网卡可用于 RoCE/RDMA | `mlnxofedinstall` 或从 DOCA 本地仓库安装 `doca-ofed` |
 | `network` | 确认网卡绑定、临时重命名、写入并应用管理网/RDMA 网络配置、写入持久化命名规则 | 配置管理面连通性，让每张 RDMA 网卡使用独立地址和路由表，并固化规划网卡名 | `/etc/netplan/`、`/etc/sysconfig/network-scripts/`、`/etc/udev/rules.d/70-kunlun-management-net.rules`、`/etc/udev/rules.d/71-kunlun-rdma-net.rules`、`netplan apply`、`nmcli`、`ifup` |
@@ -732,16 +793,22 @@ ipmitool power soft
 
 | 位置 | 来源 | 生命周期和用途 |
 | --- | --- | --- |
-| `/var/lib/envinit/apply-progress.json` | 默认全流程 apply | 失败续跑 checkpoint，配置或目标变化时自动失效；`--restart` 删除后重建 |
+| `/var/lib/envinit/apply-progress.json` | 默认全流程 apply | 失败续跑 checkpoint，配置或目标变化时自动失效；`--restart` 删除后重建。文件 `0600`、目录 `0700` |
+| `/var/lib/envinit/tmp-journal` | 所有 apply | 记录本次运行在系统目录旁创建的临时文件/目录；下次 apply 持锁启动时清扫已结束进程留下的残留，存活进程的不动 |
 | `/var/lib/envinit/apply.lock` | 所有 apply 模式 | 主机级互斥锁；全流程、单 stage、探测和配置写入不能并发执行 |
-| `/var/lib/envinit/operations/*.json` | 厂商安装、固件、自定义命令和电源动作 | 保存材料/目标指纹和 running、unknown、unverified、verified 状态；未知状态不会被 `--restart` 绕过 |
+| `/var/lib/envinit/operations/*.json` | 厂商安装、固件、自定义命令和电源动作 | 保存材料/目标指纹和 running、failed、success 等状态；成功即跳过、失败或残留 running 即重跑；`--restart` 会清空整个目录，`--rerun-recorded` 强制重跑 |
+| `/var/lib/envinit/network-rollback/` | 立即生效模式下的 `network` | 自动回滚定时任务使用的快照和恢复脚本；仅在改网络前创建，成功后清理 |
+| `/var/lib/envinit/network-restore-todo.json`、`/var/lib/envinit/network-deferred.json` | `network` | 回滚失败时的持久化待办，以及延迟生效模式下尚未应用的网络改动记录 |
 | `/var/lib/envinit/nic-bindings.json` | `network` / `udev` | 保存规划指纹、槽位、MAC 和自动探测/人工确认来源；设备或规划变化时要求重新确认 |
 | `/var/lib/envinit/rdma-probe.json` | 临时主动探测 | 只在工具临时拉起原本关闭的物理口时存在；正常、失败或取消时恢复，异常退出后下次 apply 优先恢复 |
 | `/var/lib/envinit/network-files.json` | `network` | 保存工具拥有的网络文件摘要和精确策略路由对象；接口减少或后端切换时只回收仍与摘要一致的旧对象 |
 | `/var/lib/envinit/kernel-boot-config.json` | `kernel` | 记录已成功生成的启动配置指纹；源配置未变化时不重复重建，失败后可安全重试 |
-| `/var/lib/envinit/selected_interfaces` | `network` / `udev` | 人工确认后的管理网和 RDMA 物理口绑定，供后续运行和启动时复用 |
+| `/var/lib/envinit/selected_interfaces` | `network` / `udev` | 人工确认后的管理网和 RDMA 物理口绑定，供后续运行和启动时复用；权限 `0600`（`rdma.service` 以 root 读取） |
 | `/etc/rdma/rdma_conf/selected_interfaces` | `network` / `udev` | 指向 `/var/lib/envinit/selected_interfaces` 的兼容软链接，不再单独维护第二份选择数据 |
-| `/var/lib/envinit/mst-devices.json` | `mlxconfig` | 已确认的 `/dev/mst/*_pciconf*` 设备列表；后续运行优先复用，设备状态不一致时重新确认 |
+| `/var/lib/envinit/mst-devices.json` | `mlxconfig` | 已确认的 `/dev/mst/*_pciconf*` 设备列表；后续运行优先复用，设备状态不一致时重新确认；权限 `0600` |
+| `/var/lib/envinit/check-reports/check-<时间>.zip` | `check` | 每次 check 自动持久化的报告（含 `report.txt`、`report.json` 和 `logs/`）；目录权限 `0700`；可用 `ENVINIT_CHECK_REPORT_DIR` 改位置 |
+| `/var/lib/envinit/check-reports/.staging/` | `check` | 原始日志暂存目录；启动时清扫已结束进程留下的目录 |
+| `/var/lib/envinit/tmp/xccl/` | `check`（XCCL） | 临时私钥和运行时暂存目录，权限 `0700`；启动时清扫已结束进程留下的目录 |
 | `/var/lib/envinit/backups/<时间>/<原绝对路径>` 或 `defaults.backup_root` 指定位置 | 所有可能覆盖既有文件的 stage | 统一保存自动备份并保留原路径层级；不再在活动配置文件旁生成 `.bak.<时间>` |
 | `/opt/kunlun-apt-repo`、`/opt/kunlun-rpm-repo` 或 bundle 的 `copy_to` | `software` | 从交付目录复制到本机的离线软件源 |
 | `/etc/apt/sources.list.d/kunlun-offline.list` 或 `/etc/yum.repos.d/kunlun-offline.repo` | `software` | envinit 管理的本地软件源配置；是否禁用其他源由 `platform_options` 控制 |
@@ -753,7 +820,33 @@ ipmitool power soft
 | `/usr/local/sbin/kunlun-post-boot.sh`、`/etc/systemd/system/kunlun-post-boot.service` | `post` | 每次开机恢复 ACS、MaxReadReq、ring buffer、adaptive routing 和 CNP DSCP 调优 |
 | `post_packages`、`post_tasks` 指定的目标 | `post` | 属于用户在 bundle 中明确要求安装、复制、移动、创建或执行的内容 |
 
+apply 过程中在系统目录旁创建的临时文件（`.envinit-atomic-*`、`.envinit-move-*`、`.envinit-dir-*`、`.envinit-backup-*`、`.envinit-old-*`、`.apply-progress-*.tmp`）必须与目标文件同文件系统，才能保证 rename 原子性，因此不能搬到 `/tmp`。工具改为在创建前把路径写入 `/var/lib/envinit/tmp-journal`，并在下次持锁启动时清扫；`/var/lib/envinit` 下的 netplan 校验目录和 inventory 写回临时文件同样按进程号命名并在启动时清扫。
+
 `check` 不使用 apply checkpoint。bandwidth 和 rdma-ping 只产生测试流量与输出；XCCL 会在 `check.xccl.work_root/<run-id>` 创建本轮运行时，并可能临时创建 `/var/lib/envinit/check-runtime/mpich-5.0.1` 软链接和带本轮标记的 `authorized_keys` 行。正常结束或中途失败都会进入清理，只删除本轮拥有的目录、软链接和授权行；已有系统 MPICH、其他 SSH key 和 SSH 配置不会被删除。
+
+### 5.10 网络自动回滚与延迟生效
+
+改网络是整个流程里唯一可能让机器失联的动作，因此有两条独立的安全机制。
+
+**延迟生效（默认）**：`defaults.apply_network_immediately` 默认 `false`。`network` 只写入配置文件和持久化命名规则，不执行 `netplan apply`、`nmcli up` 或 `ifup`；未应用的网络改动记录在 `/var/lib/envinit/network-deferred.json`，后续 apply 会重新接管并完成应用。此时**不会**启动自动回滚任务，日志会说明原因。
+
+**立即生效 + 自动回滚**：显式设置 `apply_network_immediately: true` 时，工具会在动网络**之前**：
+
+1. 采集当前网络配置快照，写入 `/var/lib/envinit/network-rollback/`；
+2. 用 `systemd-run` 启动一个独立于本进程的定时任务 `envinit-network-rollback`，`defaults.network_rollback_seconds`（默认 `300`，范围 `30`–`3600`）秒后自动恢复旧配置；
+3. 打印如何取消、如何查看状态、如何立即恢复；
+4. 只有上述步骤全部成功才开始改网络。缺少 `systemd-run` 时直接报错退出，网络完全不变——不会静默降级成“没有回滚”。
+
+只有整轮改动完全成功才会取消该定时任务；任何失败、中断或进程被强杀都不会取消，机器会在超时后自动回到旧配置。回滚本身失败时会留下 `/var/lib/envinit/network-restore-todo.json` 并明确报错。
+
+| 字段 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `defaults.network_rollback_seconds` | `300` | `30`–`3600` | 自动回滚的延迟秒数；超出范围在配置校验阶段就拒绝 |
+| `defaults.network_worker_timeout_seconds` | `1800` | `60`–`7200` | 前台等待网络改动子任务的最长秒数 |
+
+如果一次网络改动没走完、机器仍可达但记录仍在，再次 apply 会被“未完成的网络改动”拦住：确认旧配置可以放弃时加 `--abandon-network-change` 放弃本次改动（恢复被挂起的文件、清除标记），再重新应用。
+
+现场必须按 [附录 A](#附录-a网络自动回滚实机回归清单) 完成实机回归后再交付。
 
 ## 6. planning.csv 结构
 
@@ -920,6 +1013,7 @@ bundle 使用严格 JSON 字段校验：字段名拼写错误、已经删除的�
 "apply_timeouts": {
   "default_seconds": 360,
   "stages": {
+    "hostname": 60,
     "software": 360,
     "ofed": 0,
     "network": 360,
@@ -937,7 +1031,10 @@ bundle 使用严格 JSON 字段校验：字段名拼写错误、已经删除的�
 ```
 
 - 单位为秒，`0` 表示不限时。
+- 字符串 `"-"` 表示“使用内置默认值”，用于在继承的模板里显式撤销某个 stage 的覆盖值。
+- 上限为 `86400` 秒（24 小时）；负数、非整数和超过上限的值在加载 bundle 时就报错。
 - `default_seconds` 用于 `stages` 未列出的 stage，默认 `360`。
+- `hostname` 默认 `60`：`hostnamectl set-hostname` 只应耗时几秒。
 - `ofed`、`xre`、`xdr`、`firmware` 默认 `0`：编译内核模块、安装驱动和刷写固件本就可能持续很久，硬超时会误杀正常安装。
 - `post` 默认 `0`：`post_tasks` 可能包含现场自定义的长任务，不设上限。
 - 省略整个 `apply_timeouts` 时使用上表内置默认值；只填 `default_seconds` 时长命令 stage 仍需显式写 `0` 才不限时。
@@ -958,7 +1055,9 @@ bundle 使用严格 JSON 字段校验：字段名拼写错误、已经删除的�
 | `bond_mii_monitor_interval` | `active-backup` 链路探测间隔，默认 `100` |
 | `bond_lacp_rate`、`bond_transmit_hash_policy` | `802.3ad` 参数 |
 | `configure_management_network` | 是否配置管理网；默认 `true`。关闭后只配置 RDMA 网络 |
-| `apply_network_immediately` | 是否立即应用网络配置；默认 `true`。关闭后只落文件，不执行 `netplan apply`、`nmcli up` 或 `ifup`。示例配置默认关闭；对已经通过带内网络接入的机器，强烈建议保持为 `false`，避免工具运行过程中重载当前网络导致失联 |
+| `apply_network_immediately` | 是否立即应用网络配置；**默认 `false`**。关闭后只落文件，不执行 `netplan apply`、`nmcli up` 或 `ifup`，未应用的改动由后续 apply 接管。显式设为 `true` 时会先启动自动回滚定时任务（见 [5.10](#510-网络自动回滚与延迟生效)）；对已经通过带内网络接入的机器，强烈建议保持 `false` |
+| `network_rollback_seconds` | 立即生效模式下自动回滚的延迟秒数；默认 `300`，范围 `30`–`3600` |
+| `network_worker_timeout_seconds` | 前台等待网络改动子任务的最长秒数；默认 `1800`，范围 `60`–`7200` |
 | `rdma_mode` | RDMA 工作模式：`full`、`names_only` 或 `off`，默认 `full` |
 | `rdma_mtu`、`route_priority` | RDMA 三层网络共用参数；逐口 IP、prefix、gateway 来自 inventory |
 
@@ -1217,7 +1316,7 @@ MST Device Review 中使用上下方向键或 `j/k` 移动，空格切换当前�
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `user` | `root` | SSH/SCP 登录用户 |
-| `port` | 未设置（22）| 控制通道端口，以 `-o Port=` 形式同时作用于 `ssh` 和 `scp`；`options` 里显式写了 `Port=` 时以 `options` 为准 |
+| `port` | 未设置（22）| 控制通道端口，以 `-o Port=` 形式同时作用于 `ssh` 和 `scp`；`options` 里显式写了 `Port=` 时以 `options` 为准。允许 `0`–`65535`，`0` 表示沿用 ssh 默认端口 |
 | `options` | `[]` | 原样追加到 `ssh` 和 `scp` 的公共参数；固定私钥建议写成 `["-o","IdentityFile=/path/key"]`。裸的 `-p`/`-P` 会在加载时被拒绝，因为 ssh 用 `-p` 而 scp 用 `-P`，同一组参数无法同时兼容两者 |
 
 远端目标如果被识别为本机，会直接执行本地 shell 或本地复制，不再套 SSH。远端 SSH/SCP 遇到握手重置、连接超时、`MaxStartups` 等暂态错误时最多尝试三次。
@@ -1227,7 +1326,7 @@ MST Device Review 中使用上下方向键或 `j/k` 移动，空格切换当前�
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `iterations` | `100` | 传给 `ib_write_bw -n` 的迭代次数 |
-| `run_by_duration` | `false` | `true` 时使用 `-D duration -f 2 -N`，不再使用 `-n`；交互向导默认启用 |
+| `run_by_duration` | `false` | `true` 时使用 `-D duration -N`，不再使用 `-n`；交互向导默认启用。**不再传 `-f 2`**：perftest 的 `-f` 是 `--margin`（统计余量），并要求 `duration > 2 × margin`，固定写死会让所有短时长流直接失败 |
 | `bandwidth_qps` | `0` | QP 数；正数传给 `-q`，`0` 使用 perftest 默认值；命令行 `--bandwidth-qps` 优先 |
 | `min_gbits` | `"auto"` | `"auto"` 按两端网卡最大支持速率的较小值乘以 70% 逐流判定；`0` 只记录；正数使用固定 Gbps 门槛 |
 | `parallel` | `false` | 是否按“不让同一批中的同一客户端/服务端 RDMA 口重复占用”的规则分批并发 |
@@ -1235,7 +1334,7 @@ MST Device Review 中使用上下方向键或 `j/k` 移动，空格切换当前�
 | `message_size` | `0` | 运行时派生字段；当前命令行会先清零，仅 `--emu-kv-transfer` 设置为 8 MiB |
 | `mmap_device` | 空 | 运行时派生字段；当前命令行会先清空，仅 `--bandwidth-mmap xdr` 设置为 `/dev/xdrdrv` |
 | `report_gbits` | `true` | 输出使用 `--report_gbits`，汇总单位为 `Gbps` |
-| `duration` | `1` | `run_by_duration=true` 时传给 `ib_write_bw -D`；交互向导默认调整为 10 秒 |
+| `duration` | `1` | `run_by_duration=true` 时传给 `ib_write_bw -D`；交互向导默认调整为 10 秒。duration 模式下小于 `5` 秒会在校验阶段直接报错 |
 | `gid_index` | `"auto"` | Verbs 模式按目标设备和端口自动探测；也可填写非负整数覆盖；RDMA-CM 模式由对端 RDMA IP 选路 |
 | `rdma_groups` | 省略 | 旧 bundle 兼容字段；新配置从 inventory/defaults 的 `rdmaN_name`、sysfs 和 topo 动态生成 |
 
@@ -1246,6 +1345,33 @@ MST Device Review 中使用上下方向键或 `j/k` 移动，空格切换当前�
 | `count` | `3` | 每条路径发送的 ping 包数；可由 `--rdma-ping-count` 覆盖 |
 | `payload_size` | `"auto"` | 按两端实际测试接口的最低 MTU 计算 `MTU - 28`；也可填写整数覆盖 |
 | `timeout` | `2` | 每个 ping 包的等待秒数；可由 `--rdma-ping-timeout` 覆盖 |
+
+#### 7.8.1 check.counter_whitelist：计数器分类白名单
+
+计数器判定采用“白名单 + 三种颜色”。**分类结果本身永远不会让 check 失败**：真正的错误计数显示为 `WARN`（黄），拥塞控制、流控和已纠正 FEC 等正常计数显示为 `PASS`（绿）。注意：计数器**采集**失败（`ethtool -S` 没有数据、RDMA sysfs 读不到）仍然会让 check 失败——“没采到数据”不等于“计数器干净”。bundle 可以通过 `check.counter_whitelist` 扩展或覆盖内置分类：
+
+```json
+"counter_whitelist": {
+  "pass": ["rp_cnp_ignored"],
+  "warn": ["roce_adp_retrans", "roce_adp_retrans_to", "rx_prio#_cong_discard", "bnxt_re res_*"],
+  "ignore": []
+}
+```
+
+| 分组 | 含义 |
+| --- | --- |
+| `pass` | 增长属于正常现象，显示 `PASS`/绿 |
+| `warn` | 属于需要关注但不判定失败的计数，显示 `WARN`/黄 |
+| `ignore` | 不参与判定，也不生成结果行 |
+
+匹配规则：
+
+- 名称先归一化：去掉 `counters.`、`hw_counters.`、`port.` 前缀和 Intel 的 `.nic` 后缀，数字段统一成 `#`，数字段前的下划线折叠。因此 `rx_err_lane_0_phy` 与 `rx_err_lane#_phy` 是同一条规则。
+- 不带 `*` 的条目按归一化后的名称精确匹配；只有结尾的 `*` 才表示前缀规则。
+- 同一个名称出现在多个分组属于配置错误，加载 bundle 时直接报错。
+- 没有参与判定的名称（未命中任何规则，或被显式放进 `ignore`）不会被猜测性判定，而是统一列在“未识别计数器”清单里，供现场补充白名单。
+
+内置边界项：`rp_cnp_ignored` 归 `pass`；`roce_adp_retrans`、`roce_adp_retrans_to`、`rx_prio#_cong_discard`、未纠正 FEC 归 `warn`；已纠正 FEC 归 `pass`；`bnxt_re` 的 `res_*` 前缀归 `warn`。
 
 `check.xccl` 的完整参数、拓扑生成、环境变量、单机/多机启动和清理机制见 8.6 节。
 
@@ -1293,7 +1419,7 @@ MST Device Review 中使用上下方向键或 `j/k` 移动，空格切换当前�
 | `type` | 必填字段 | 可选字段 | 行为 |
 | --- | --- | --- | --- |
 | `copy` | `source`、`target` | `name`、`mode` | 把交付物料复制到目标路径；`mode` 使用 `0644`、`0755` 这类八进制字符串 |
-| `cmd` | `command` | `name`、`check_command` | 先执行完成检查；已满足则跳过。没有完成检查时命令最多执行一次，之后重跑会暂停，避免在中断或未知状态下盲目重放 |
+| `cmd` | `command` | `name`、`check_command`、`always_run` | 先执行完成检查；已满足则跳过。没有完成检查时命令成功后会被记录并跳过，重跑需加 `--rerun-recorded`；`always_run: true` 表示每次 apply 都执行 |
 | `mv` | `source`、`target` | `name` | 移动宿主机路径 |
 | `rm` | `path` | `name` | 删除指定宿主机路径 |
 | `mkdir` | `path` | `name`、`mode` | 创建目录，默认权限 `0755` |
@@ -1309,7 +1435,7 @@ MST Device Review 中使用上下方向键或 `j/k` 移动，空格切换当前�
 }
 ```
 
-`action` 支持 `soft`、`off`、`cycle`、`reset`、`on`、`status` 和 `none`。不希望自动操作电源时使用：
+`action` 支持 `soft`、`off`、`cycle`（别名 `power_cycle`、`reboot`）、`reset`、`on`、`status` 和 `none`。不希望自动操作电源时使用：
 
 ```json
 "post_power_action": {
@@ -1317,7 +1443,16 @@ MST Device Review 中使用上下方向键或 `j/k` 移动，空格切换当前�
 }
 ```
 
-`confirm=true` 时必须在交互终端输入完整的 `yes` 才执行；非交互输入会跳过。整个 `post_power_action` 省略时默认是 `soft + confirm=true`；如果显式配置了某个 action 但省略 `confirm`，则不会再次询问，因此新配置建议始终明确写出 `confirm`，避免误解。
+`confirm=true` 时必须在终端（直接读取 `/dev/tty`）输入完整的 `yes` 才执行。整个 `post_power_action` 省略时默认是 `soft + confirm=true`；**显式配置了某个 action 但省略 `confirm` 时，`confirm` 也默认为 `true`**，不再静默跳过；只有显式写 `"confirm": false` 才不询问。现场没有可用终端又必须确认时，工具以退出码 `4` 报错结束；无人值守请显式加 `--confirm-all`。
+
+`action` 的实际行为以 BMC 读到的真实电源状态为准：
+
+- `soft`、`off`、`on` 有可观察的目标状态：先读 BMC 电源状态，已经处于目标状态就不执行；否则执行并记录。
+- `cycle`（含别名 `power_cycle`、`reboot`）是硬 BMC 电源循环，等效于 `ipmitool power cycle`，机箱会被直接断电再上电，不是优雅重启；日志会明确标注。
+- `reset` 走 `ipmitool power reset`，`status` 只查询。
+- `cycle`、`reset`、`status` 没有可验证的目标状态：成功后**永不自动重复**；失败或被中断后必须人工确认（退出码 `4`），确认安全后加 `--rerun-recorded` 重跑。
+
+`post_tasks` 的记录标识优先使用任务 `name`；没有 `name` 时使用输入内容的 12 位 sha256 前缀。同一 bundle 中出现重复的任务标识属于配置错误，加载时直接报错。
 
 ## 8. discover 和 check：网络发现与验收
 
@@ -1446,7 +1581,7 @@ Review 左侧是当前机器的 `mgmt`、`rdma1..rdmaN` 槽位，右侧是管理
 | `--bundle <path>` | 必需 | 读取 `check.ssh/bandwidth/rdma_ping/xccl` |
 | `--hosts <list>` | 交互可省略 | 交互终端省略时进入配置向导；非交互、`--dry-run` 或 `--no-tui` 时必需。值支持 `hostname`、`mgmt_ip` 或 `hostname=SSH地址`；旧表兼容 `host_id` |
 | `--sheet <name>` | 第一张表 | XLSX inventory 工作表 |
-| `--check-stage <list>` | `all` | `bandwidth`、`rdma-ping`、`xccl` 或组合；`--checks` 是弃用别名 |
+| `--check-stage <list>` | `all` | `bandwidth`、`rdma-ping`、`xccl` 或组合；分隔符统一为逗号、分号、竖线或空白，留空报错；`--checks` 是弃用别名 |
 | `--dry-run` | `false` | 不启动测试流量；不同子检查的只读发现边界见下文 |
 | `--no-tui` | `false` | 即使 stdout 是交互终端也禁用 check TUI，改用普通文本结果；适合脚本和伪终端 |
 | `--bandwidth-qps <n>` | bundle 值 | 覆盖 `check.bandwidth.bandwidth_qps`，必须非负 |
@@ -1499,6 +1634,8 @@ check 的显式映射只覆盖控制通道，不会像 discover 一样按远端 
 | --- | --- | --- | --- |
 | `discover` | `ssh`；本机目标无需 SSH | `hostnamectl` 或 `hostname`、`ip`、`show_gids` | 可按远端 hostname 匹配或新增；匹配多行时使用 `inventory身份=SSH地址`；允许暂时没有 `mgmt_ip` |
 | `bandwidth` | 能控制所有目标 | `ib_write_bw`、`ethtool`、可读取 RDMA sysfs | 必须有 `rdmaN_name`；正式 RDMA 验收应同时有 `rdmaN_ip` |
+
+非 dry-run 的 check 在起流之前会先做预检：目标机缺少 `ethtool` 属于硬错误，直接终止本次运行，而不是在没有计数器数据的情况下给出“干净”的结论。
 | `rdma-ping` | 能控制所有目标 | IPv4 `ping`、`ethtool` | 每个参测槽位必须同时有 `rdmaN_name`、`rdmaN_ip` |
 | XDR bandwidth | 同 bandwidth | 支持 mmap 的 `ib_write_bw`、`xpu-smi`、`/dev/xdrdrv` | `rdmaN_name`，topo 的直接 `mlx5_N` 列或 NIC legend 必须包含对应 IB device |
 | `xccl` | 多机模式需要 `ssh-keygen`；物料路径从当前工作目录读取 | `xpu-smi`、XRE/XPU 动态库、tar；可运行临时 MPICH/XCCL | 必须列出全部参测 `rdmaN_name`；不同机器的 Linux 接口名、RDMA device 编号和本地槽位顺序可以不同，程序按 topo 与 rail 语义对齐；只有自动信息无法表达隔离 rail 时才填写 `rdmaN_rail_id` |
@@ -1526,8 +1663,8 @@ check 的显式映射只覆盖控制通道，不会像 discover 一样按远端 
 
 | 参数 | 对测试的影响 |
 | --- | --- |
-| `check.bandwidth.run_by_duration` | `true` 时使用 `-D <duration> -f 2 -N`；`false` 时使用迭代次数 |
-| `check.bandwidth.duration` | duration 模式的持续秒数；向导默认临时调整为 10 秒 |
+| `check.bandwidth.run_by_duration` | `true` 时使用 `-D <duration> -N`（不传 `-f`）；`false` 时使用迭代次数 |
+| `check.bandwidth.duration` | duration 模式的持续秒数；向导默认临时调整为 10 秒；必须 `>= 5` |
 | `check.bandwidth.iterations` | iteration 模式的 `ib_write_bw -n` |
 | `check.bandwidth.message_size` | 正数时添加 `-s`；向导默认临时调整为 1 MiB |
 | `check.bandwidth.bandwidth_qps` | 正数时添加 `-q` |
@@ -1923,7 +2060,17 @@ EVAL  SIZE(B)    COUNT     TYPE   OP   MODE          TIME(us)  ALGBW(GB/s)  BUSB
 
 ### 8.7 汇总结果、计数器和退出状态
 
-交互式 Check 在测试结束后可按 `e` 导出 ZIP 报告。界面会显示默认路径 `./check-reports/check-<时间>.zip`；可直接编辑，`Ctrl+U` 清空路径，Enter 保存，Esc 取消。已有同名文件不会被覆盖。导出后界面显示实际保存路径，仍可查看结果或进行单项重测。压缩包包含 `report.txt`、`report.json`，以及 `logs/` 下的预检、各测试阶段、计数器和单项重测日志（只创建实际产生内容的日志文件）。报告保留本轮原始结论；单项重测单独列出，不把原始失败改写为整轮通过。Check 在预检阶段就启动结果界面，因此预检失败、测试失败或取消后也能导出已采集的内容；未运行的项目不会被标为通过。ZIP 只保存在运行 Check 的本机，可能包含主机地址、命令输出及现场信息，交付时按现场诊断材料保管。
+**报告自动持久化。** 每次 `check`（包括 `--dry-run`、预检失败、测试失败和被取消的运行）都会自动写一份 ZIP 报告，不再依赖人工按 `e` 导出：
+
+```text
+/var/lib/envinit/check-reports/check-<时间>.zip
+```
+
+目录权限 `0700`；可用环境变量 `ENVINIT_CHECK_REPORT_DIR` 改位置（不可写时回退到 `~/.envinit/check-reports`）。交互式 Check 结束后仍可按 `e` 另存一份到任意路径：界面会显示默认路径，可直接编辑，`Ctrl+U` 清空路径，Enter 保存，Esc 取消；已有同名文件不会被覆盖。
+
+压缩包包含 `report.txt`、`report.json`，以及 `logs/` 下的预检、各测试阶段、计数器和单项重测日志（只创建实际产生内容的日志文件）。报告保留本轮原始结论；单项重测单独列出，不把原始失败改写为整轮通过。`report.json` 中的集合字段（`hosts`、`stages`、表头、行、计数器、告警、重测）始终输出数组，不会出现 `null`。
+
+**不做任何脱敏。** 报告是内部验收材料，`report.json`、`report.txt` 和 `logs/` 里的主机名、地址、GID、PCI 地址、命令输出和原始日志全部保持原样，便于直接对照现场机器和原始输出排查。报告里可能包含现场网络信息和命令输出，对外发送前请自行判断。
 
 #### 8.7.1 汇总表
 
@@ -1941,18 +2088,22 @@ EVAL  SIZE(B)    COUNT     TYPE   OP   MODE          TIME(us)  ALGBW(GB/s)  BUSB
 
 NIC 计数器来自各 `rdmaN_name` 的 `ethtool -S`，会在整个 check 前后各采集一次，因此即使只跑 rdma-ping 也会检查 NIC delta。bandwidth 或 XCCL 还会按动态解析出的 `mlx5_N` 读取 `/sys/class/infiniband/<device>/ports/*/{counters,hw_counters}`，在 RDMA 流量前后计算 device/port delta。
 
-mlx5 的 `rx_err_lane_N_phy` 名称虽然包含 `err`，Linux 驱动实际将它映射为每条物理 lane 的 FEC corrected bits。PAM4 链路上该值增长并不等价于未纠正包错误，因此汇总中保留为 `INFO`，不单独导致 check 失败。CRC、symbol error、uncorrectable FEC、drop、discard、timeout、retrans 等异常增量仍然显示 `FAIL` 并影响最终退出状态。
-
-状态含义：
+计数器按白名单分类，完整规则见 [7.8.1 check.counter_whitelist](#781-checkcounter_whitelist计数器分类白名单)。状态含义：
 
 | 状态 | 含义 |
 | --- | --- |
 | `SAME` | before/after 没有变化 |
-| `INFO` | 普通流量或非风险计数增长，仅记录 |
-| `WARN` | 计数器回退/重置，无法把负 delta 当成新增错误 |
-| `FAIL` | 丢包、discard、CRC、timeout、sequence、retrans、CNP/等待等风险计数增长 |
+| `PASS` | 白名单中的正常计数增长（拥塞控制、流控、已纠正 FEC 等），绿色 |
+| `WARN` | 需要关注的真实错误计数增长（CRC、symbol error、未纠正 FEC、drop、discard、timeout、retrans 等）或计数器回退/重置，黄色 |
+| 未识别计数器 | 没有命中任何规则的名称，只列出、不判定 |
 
-计数器采集命令本身失败也会让 check 失败，而不是只打印警告后忽略。即使带宽达到门槛，也必须同时确认 NIC 和 RDMA device 汇总中没有异常增长。
+mlx5 的 `rx_err_lane_N_phy` 名称虽然包含 `err`，Linux 驱动实际将它映射为每条物理 lane 的 FEC corrected bits；PAM4 链路上该值增长并不等价于未纠正包错误，因此归入 `PASS`。**分类结果不会让 check 失败**，但采集失败会：
+
+- `ethtool -S` 或 RDMA sysfs 没有数据 → 本次 check 失败（“没采到数据”不等于“干净”）；
+- 目标机缺少 `ethtool` → 起流前的预检直接报错；
+- Intel 网卡通过 `ethtool --include-statistics --show-fec <iface>` 采集 FEC，采不到时只打印**警告**（不是失败），日志会说明是哪张网卡、哪个驱动。
+
+即使带宽达到门槛，也必须同时确认 NIC 和 RDMA device 汇总中没有 `WARN` 级别的异常增长。
 
 #### 8.7.3 最终退出状态
 
@@ -1962,7 +2113,7 @@ mlx5 的 `rx_err_lane_N_phy` 名称虽然包含 `err`，Linux 驱动实际将它
 - rdma-ping 任一路径不是 `0% packet loss`；
 - bandwidth 任一完成流低于逐流 auto/固定门槛、auto 模式无法探测两端最大速率，或无法解析需要判定的吞吐；
 - XCCL 没有解析到性能行，或 SOP 判定档位的 in-place busbw 低于 `check.xccl.min_bus_bandwidth_gbs`；
-- NIC/RDMA device 风险计数器出现正 delta；
+- NIC/RDMA device 计数器**采集**失败（分类结果本身不会导致失败）；
 - XCCL 运行时分发、依赖检查、临时 SSH 或清理失败。
 
 单纯的非 PIX 拓扑退化显示 `WARN`，不会单独令 check 失败；但它明确表示结果可能受 PCIe/NUMA 路径限制。进入测试执行阶段后的失败会在各自汇总表后合并到最终 `check failed: ...` 错误中；目标解析、配置校验或 topo 生成这类前置错误会立即返回，避免在错误拓扑上继续起流。
@@ -2066,6 +2217,34 @@ done
 
 不要仅凭 `show_gids` 中的顺序判断改名是否正确；应以 MAC、当前主名称、规划 IP、udev 规则和 netplan/NetworkManager 配置共同确认。
 
+### 9.12 厂商 stage 提示“already succeeded in an earlier run”
+
+这是操作记录在生效：`ofed`/`xre`/`xdr`/`firmware` 上一次安装命令返回成功，本次按记录跳过，并打印手工安装提示、`--rerun-recorded` 提示和记录文件完整路径。工具**不做版本升级检测**，需要重装时：
+
+```bash
+sudo ./env_init apply ... --rerun-recorded
+```
+
+上一次失败或被中断（记录仍是 `running`）时不需要任何额外参数，会自动重跑。
+
+### 9.13 提示“未完成的网络改动”或自动回滚定时任务还在
+
+- 立即生效模式下，如果本轮没有全部成功，`envinit-network-rollback.timer` 仍处于生效状态，会在 `network_rollback_seconds` 秒后恢复旧配置。查看与手动操作：
+
+```bash
+systemctl status envinit-network-rollback.timer
+journalctl -u envinit-network-rollback
+systemctl start envinit-network-rollback.service   # 立即恢复
+systemctl stop envinit-network-rollback.timer      # 取消自动恢复
+```
+
+- 旧的网络改动记录还在、但确认可以放弃时：`sudo ./env_init apply ... --abandon-network-change`。
+- 只想避免动网络：保持 `defaults.apply_network_immediately: false`（默认值），网络改动延迟到后续 apply 或重启后生效。
+
+### 9.14 找不到 check 报告
+
+报告固定写到 `/var/lib/envinit/check-reports/check-<时间>.zip`（可用 `ENVINIT_CHECK_REPORT_DIR` 改位置），每次运行都会自动生成，不需要手动导出；交互界面里按 `e` 可以另存一份到任意路径。报告内容不做脱敏，主机名、地址和原始命令输出都保持原样。
+
 ## 10. 编译可执行文件
 
 完整操作见 [env_init 与 downloader 编译、发版操作手册](docs/build-and-release.md)，包含本地编译检查、正式 downloader 元数据注入、tag/Actions 发版、人工补发、COS 历史清理风险及交付验收。
@@ -2111,3 +2290,27 @@ dist/env_init_arch: ELF 64-bit LSB executable, ARM aarch64, statically linked
 cd /mnt/usb/env_tool
 chmod +x env_init env_init_arch
 ```
+
+## 附录 A：网络自动回滚实机回归清单
+
+自动回滚只在 `defaults.apply_network_immediately: true` 时启用。交付前必须在真机上逐项验证，并记录“网络是否仍可达”和“后台任务是否按预期取消/触发”。**当前状态：代码已实现并通过单元测试与构建检查，尚未实机验证。**
+
+| # | 场景 | 预期结果 | 实机结论 |
+| --- | --- | --- | --- |
+| 1 | 立即生效模式，正常全部成功 | 后台任务被取消；提示“已取消自动回滚”；网络为新配置；无残留后台任务 | 待验证 |
+| 2 | 立即生效模式，改网络中途报错 | 后台任务未被取消；提示“将在 N 秒后自动恢复”；N 秒后恢复旧配置；SSH 可达 | 待验证 |
+| 3 | 立即生效模式，改网络中途 Ctrl-C | 同上；且有序收尾被执行（子进程被杀、标记清除、进度写“被中断”） | 待验证 |
+| 4 | 立即生效模式，改网络中途进程被强杀 | 后台任务仍然存活；N 秒后恢复旧配置；SSH 可达 | 待验证 |
+| 5 | 立即生效模式，改网络中途断电 | 重启后旧配置生效；无残留标记；再次 apply 能正常开始 | 待验证 |
+| 6 | 后台任务自己启动失败（例如系统不支持 `systemd-run`） | 在动网络之前就报错退出，网络完全不变；不能静默降级为没有回滚 | 待验证 |
+| 7 | 后台任务触发回滚但回滚失败 | 留下持久化待办文件 `/var/lib/envinit/network-restore-todo.json` 并明确报错；不能静默 | 待验证 |
+| 8 | 延迟生效模式（只写文件） | 不启动后台任务；日志里说明原因 | 待验证 |
+| 9 | 回滚后再次 apply | 能正常开始，不被“未完成的网络改动记录”拦住 | 待验证 |
+| 10 | 超时值设为极小 / 极大 / 非法 | 配置校验阶段就拒绝，不等到执行 | 待验证 |
+| 11 | 提示信息完整性 | 启动后立即能看到：后台任务存在、超时时间、怎么手动取消、怎么查看状态 | 待验证 |
+| 12 | 多次连续 apply | 不会残留多个后台任务；旧的会被清理或复用 | 待验证 |
+
+另有两项结论需要在现场确认：
+
+- `perftest` 的 `-f` 是 `--margin`，并要求 `duration > 2 × margin`。当前实现不再传 `-f`，并要求 duration 模式至少 5 秒；需要在现场 perftest 版本上确认。
+- `sudo` 是否会剥离 `SSH_CONNECTION` 环境变量，会影响“远端会话检测”的判断，需要在现场确认。

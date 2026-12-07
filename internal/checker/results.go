@@ -9,6 +9,36 @@ import (
 	"strings"
 )
 
+// compareOrderedStrings compares label pairs in order and returns the first
+// difference, so sort keys stay in their documented priority.
+func compareOrderedStrings(pairs ...[2]string) int {
+	for _, pair := range pairs {
+		if pair[0] != pair[1] {
+			return strings.Compare(pair[0], pair[1])
+		}
+	}
+	return 0
+}
+
+// comparePortValues orders port labels numerically so 1859 sorts before 18516.
+// Non-numeric labels (a device without a port number) fall back to a plain
+// string comparison.
+func comparePortValues(left, right string) int {
+	leftNumber, leftErr := strconv.Atoi(strings.TrimSpace(left))
+	rightNumber, rightErr := strconv.Atoi(strings.TrimSpace(right))
+	if leftErr == nil && rightErr == nil {
+		switch {
+		case leftNumber < rightNumber:
+			return -1
+		case leftNumber > rightNumber:
+			return 1
+		default:
+			return strings.Compare(left, right)
+		}
+	}
+	return strings.Compare(left, right)
+}
+
 func printBandwidthResultTable(output io.Writer, results []Result) {
 	if len(results) == 0 {
 		fmt.Fprintln(output, "WARN bandwidth results: no completed bandwidth streams")
@@ -29,26 +59,28 @@ func printBandwidthResultTable(output io.Writer, results []Result) {
 		if left.Failure != right.Failure {
 			return left.Failure
 		}
-		for _, pair := range [][2]string{
-			{left.Client, right.Client},
-			{left.Server, right.Server},
-			{left.ClientNIC, right.ClientNIC},
-			{left.ServerNIC, right.ServerNIC},
-			{left.ClientIP, right.ClientIP},
-			{left.ServerIP, right.ServerIP},
-			{left.ClientDev, right.ClientDev},
-			{left.ServerDev, right.ServerDev},
-			{left.Port, right.Port},
-			{left.ClientXP, right.ClientXP},
-			{left.ServerXP, right.ServerXP},
-			{left.ClientTopo, right.ClientTopo},
-			{left.ServerTopo, right.ServerTopo},
-		} {
-			if pair[0] != pair[1] {
-				return pair[0] < pair[1]
-			}
+		if order := compareOrderedStrings(
+			[2]string{left.Client, right.Client},
+			[2]string{left.Server, right.Server},
+			[2]string{left.ClientNIC, right.ClientNIC},
+			[2]string{left.ServerNIC, right.ServerNIC},
+			[2]string{left.ClientIP, right.ClientIP},
+			[2]string{left.ServerIP, right.ServerIP},
+			[2]string{left.ClientDev, right.ClientDev},
+			[2]string{left.ServerDev, right.ServerDev},
+		); order != 0 {
+			return order < 0
 		}
-		return false
+		// The port keeps its place in the key order, but compares numerically.
+		if order := comparePortValues(left.Port, right.Port); order != 0 {
+			return order < 0
+		}
+		return compareOrderedStrings(
+			[2]string{left.ClientXP, right.ClientXP},
+			[2]string{left.ServerXP, right.ServerXP},
+			[2]string{left.ClientTopo, right.ClientTopo},
+			[2]string{left.ServerTopo, right.ServerTopo},
+		) < 0
 	})
 
 	headers := bandwidthResultHeaders()
@@ -85,7 +117,7 @@ func printBandwidthResultTable(output io.Writer, results []Result) {
 func printBandwidthFailureDetails(output io.Writer, results []Result) {
 	printedHeader := false
 	for _, result := range results {
-		if result.ClientError == "" && result.ServerError == "" {
+		if result.ClientError == "" && result.ServerError == "" && (result.Measured || result.DryRun) {
 			continue
 		}
 		if !printedHeader {
@@ -93,8 +125,15 @@ func printBandwidthFailureDetails(output io.Writer, results []Result) {
 			printedHeader = true
 		}
 		fmt.Fprintf(output, "FAIL %s -> %s %s port=%d\n", result.Client.Name, result.Server.Name, resultLabel(result), result.Port)
-		printBandwidthSideDetails(output, "CLIENT", result.Client.Name, result.ClientError, result.ClientOutput)
-		printBandwidthSideDetails(output, "SERVER", result.Server.Name, result.ServerError, result.ServerOutput)
+		if !result.Measured && result.NoDataReason != "" {
+			fmt.Fprintf(output, "  NO DATA: %s\n", result.NoDataReason)
+		}
+		if result.ClientError != "" || result.ClientOutput != "" {
+			printBandwidthSideDetails(output, "CLIENT", result.Client.Name, result.ClientError, result.ClientOutput)
+		}
+		if result.ServerError != "" || result.ServerOutput != "" {
+			printBandwidthSideDetails(output, "SERVER", result.Server.Name, result.ServerError, result.ServerOutput)
+		}
 	}
 }
 
@@ -116,6 +155,9 @@ func printBandwidthSideDetails(output io.Writer, side, host, errorText, rawOutpu
 
 func bandwidthResultStatus(result Result) string {
 	if !result.Passed || result.ClientError != "" || result.ServerError != "" {
+		return "FAIL"
+	}
+	if !result.Measured && !result.DryRun {
 		return "FAIL"
 	}
 	if result.Degraded {
@@ -148,6 +190,9 @@ func bandwidthResultRowFromResult(result Result, status string) bandwidthResultR
 	}
 	if status == "FAIL" && (result.ClientError != "" || result.ServerError != "") {
 		row.Bandwidth = "error (details below)"
+	}
+	if status == "FAIL" && !result.Measured && !result.DryRun && result.ClientError == "" && result.ServerError == "" {
+		row.Bandwidth = "no data (details below)"
 	}
 	return row
 }

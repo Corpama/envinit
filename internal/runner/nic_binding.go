@@ -637,11 +637,19 @@ func (a *App) netDeviceByMAC() (map[string]netDevice, error) {
 		return nil, err
 	}
 	out := make(map[string]netDevice, len(devices))
+	owner := make(map[string]string, len(devices))
 	for _, device := range devices {
 		if device.MAC == "" {
 			continue
 		}
-		out[device.MAC] = device
+		mac := strings.ToLower(strings.TrimSpace(device.MAC))
+		if previous, exists := owner[mac]; exists {
+			// Keeping only one of them would let a rename be judged against the
+			// wrong physical NIC.
+			return nil, fmt.Errorf("interfaces %s and %s report the same MAC %s; fix the duplicate MAC before continuing", previous, device.Name, mac)
+		}
+		owner[mac] = device.Name
+		out[mac] = device
 	}
 	return out, nil
 }
@@ -659,32 +667,6 @@ func (a *App) discoverMgmtDevices() ([]netDevice, error) {
 		}
 	}
 	return netDevicesExcludingBindings(devices, decision.RDMA), nil
-}
-
-func (a *App) discoverManualMgmtDevices() ([]netDevice, error) {
-	devices, err := a.discoverNetDevices()
-	if err != nil {
-		return nil, err
-	}
-	rdmaNames := map[string]bool{}
-	for _, item := range a.Machine.RDMA {
-		rdmaNames[item.Name] = true
-	}
-	rdmaMACs := map[string]bool{}
-	for _, item := range a.Machine.RDMA {
-		if strings.TrimSpace(item.MAC) != "" {
-			rdmaMACs[strings.TrimSpace(item.MAC)] = true
-		}
-	}
-	candidates := make([]netDevice, 0, len(devices))
-	for _, device := range devices {
-		if rdmaNames[device.Name] || rdmaMACs[device.MAC] {
-			continue
-		}
-		candidates = append(candidates, device)
-	}
-	sortNetDevices(candidates)
-	return candidates, nil
 }
 
 func (a *App) discoverRDMADevices() ([]netDevice, error) {
@@ -1085,15 +1067,4 @@ func readDeviceOptionalTrim(devicePath string, name string) string {
 		return ""
 	}
 	return readOptionalTrim(filepath.Join(devicePath, name))
-}
-
-func describeNetDevices(devices []netDevice) string {
-	if len(devices) == 0 {
-		return "none"
-	}
-	parts := make([]string, 0, len(devices))
-	for _, device := range devices {
-		parts = append(parts, fmt.Sprintf("%s(mac=%s,pci=%s,driver=%s,speed=%s,link=%s,ib=%t,model=%s,port=%s,dev_port=%d)", device.Name, device.MAC, device.PCI, device.Driver, deviceSpeedLabel(device), deviceLinkLabel(device), device.HasInfiniband, deviceModelLabel(device), device.PhysPortName, device.DevPort))
-	}
-	return strings.Join(parts, ", ")
 }

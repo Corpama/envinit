@@ -1,11 +1,14 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"envinit/internal/spec"
@@ -40,6 +43,7 @@ const (
 )
 
 var stageOrder = []string{
+	"hostname",
 	"software",
 	"ofed",
 	"network",
@@ -73,8 +77,15 @@ type App struct {
 	HostSpecified           bool
 	ResumeApply             bool
 	ResetApplyProgress      bool
+	RerunRecorded           bool
+	AbandonNetworkChange    bool
+	ConfirmAll              bool
+	Version                 string
+	interruptCtx            context.Context
 
 	networkApplyDeferred       bool
+	deferredNetworkApply       bool
+	networkRollbackActive      bool
 	confirmedInterfaceBindings []interfaceBinding
 	interfaceBindingsConfirmed bool
 	udevRulesPersisted         bool
@@ -87,6 +98,7 @@ type App struct {
 	networkTransaction         *networkTransaction
 	networkWorker              bool
 	applyUnlock                func()
+	probeBlocked               error
 }
 
 func New(bundle spec.Bundle, records []spec.MachineRecord, host string, root string, dryRun bool, stages map[string]bool, out io.Writer) (*App, error) {
@@ -133,7 +145,7 @@ func New(bundle spec.Bundle, records []spec.MachineRecord, host string, root str
 func (a *App) Apply() error {
 	if !a.DryRun {
 		if a.Root != "" && a.Root != "/" {
-			return errors.New("apply mode does not support --root; use plan for alternate-root previews")
+			return errors.New("apply mode does not support an alternate filesystem root")
 		}
 		if os.Geteuid() != 0 {
 			return errors.New("apply mode must be run as root")
@@ -141,7 +153,15 @@ func (a *App) Apply() error {
 		if err := requireApplyTTY(); err != nil {
 			return err
 		}
-		unlock, err := acquireExecutionLock(a.targetPath("/var/lib/envinit/apply.lock"))
+		interruptCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopSignals()
+		a.interruptCtx = interruptCtx
+		unlock, err := acquireExecutionLockWithHolder(a.targetPath("/var/lib/envinit/apply.lock"), executionLockHolder{
+			PID:       os.Getpid(),
+			StartedAt: time.Now().UTC(),
+			Version:   a.Version,
+			Stage:     "startup",
+		})
 		if err != nil {
 			return err
 		}
@@ -152,22 +172,56 @@ func (a *App) Apply() error {
 				a.applyUnlock = nil
 			}
 		}()
+		// The lock is held, so no other apply owns the leftovers of an earlier
+		// interrupted run: clean them up and start recording this run.
+		sweepTempArtifacts(a.Root)
+		enableTempJournal(a.Root)
+		defer disableTempJournal()
+		// An interrupted probe is recovered when possible. When it cannot be
+		// recovered, only the stages that need the probed NIC are refused, so a
+		// run such as --stages software is not blocked by an unrelated NIC.
 		if err := a.recoverInterruptedProbe(); err != nil {
+			a.probeBlocked = err
+			a.logf("warning: RDMA probe recovery did not finish: %v", err)
+			a.logf("stages that need the probed NIC (network, udev) are refused until it is fixed; after fixing the interface, delete %s and rerun", a.targetPath(probeRecoveryFile))
+		}
+		if a.AbandonNetworkChange {
+			if err := a.abandonNetworkChange(); err != nil {
+				return err
+			}
+		}
+		if err := a.recoverInterruptedNetworkChange(); err != nil {
 			return err
 		}
 	}
-	if err := a.ensureHostname(); err != nil {
-		return err
-	}
 	if err := a.runSelectedStages(); err != nil {
-		return err
+		return a.wrapInterrupt(err)
 	}
 	if a.stageEnabled("udev") && !a.stageEnabled("network") {
 		if err := a.runStage("udev"); err != nil {
-			return err
+			return a.wrapInterrupt(err)
+		}
+	}
+	if !a.DryRun {
+		if _, err := a.PruneBackups(defaultBackupRetention); err != nil {
+			a.logf("warning: could not prune old backups: %v", err)
 		}
 	}
 	return nil
+}
+
+// wrapInterrupt turns a failure that was caused by SIGINT/SIGTERM into an
+// orderly-stop result, after the stage-specific cleanup already ran.
+func (a *App) wrapInterrupt(err error) error {
+	if err == nil || a.interruptCtx == nil || a.interruptCtx.Err() == nil {
+		return err
+	}
+	a.logf("stopped safely after an interrupt; rerun to continue from the saved progress")
+	return fmt.Errorf("%w: %w", ErrInterrupted, err)
+}
+
+func (a *App) interrupted() bool {
+	return a.interruptCtx != nil && a.interruptCtx.Err() != nil
 }
 
 func (a *App) runSelectedStages() error {
@@ -201,12 +255,31 @@ func requireApplyTTY() error {
 	return nil
 }
 
+// stageNeedsProbedNIC reports the stages that touch the RDMA NIC an interrupted
+// probe may have left in a temporary state.
+func stageNeedsProbedNIC(stage string) bool {
+	switch stage {
+	case "network", "udev":
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *App) runStage(stage string) error {
 	a.logf("==> stage: %s", stage)
+	if a.probeBlocked != nil && stageNeedsProbedNIC(stage) {
+		return fmt.Errorf("%w: stage %s needs the NIC left behind by an interrupted RDMA probe (%v); fix the interface and delete %s, or rerun with stages that do not touch RDMA NICs", ErrManualIntervention, stage, a.probeBlocked, a.targetPath(probeRecoveryFile))
+	}
+	if !a.DryRun {
+		updateLockHolderStage(a.targetPath("/var/lib/envinit/apply.lock"), stage)
+	}
 	previousTimeout := a.currentStageTimeout
 	a.currentStageTimeout = a.Bundle.ApplyTimeouts.StageTimeout(stage)
 	defer func() { a.currentStageTimeout = previousTimeout }()
 	switch stage {
+	case "hostname":
+		return a.ensureHostname()
 	case "network":
 		return a.runNetworkStage()
 	case "udev":
@@ -236,14 +309,18 @@ func (a *App) runStage(stage string) error {
 	}
 }
 
-func IsKnownStage(stage string) bool {
-	_, ok := CanonicalStage(stage)
-	return ok
+// StageNames lists every accepted stage name in execution order, so error
+// messages and usage text can name the real set instead of a stale copy.
+func StageNames() []string {
+	names := append([]string(nil), stageOrder...)
+	return append(names, "udev")
 }
 
 func CanonicalStage(stage string) (string, bool) {
 	stage = strings.TrimSpace(strings.ToLower(stage))
 	switch stage {
+	case "hostname", "host-name", "host_name", "hostnames":
+		return "hostname", true
 	case "software", "software-repo", "software_repo", "softwarerepo", "packages", "package", "repo", "apt", "yum":
 		return "software", true
 	case "kernel", "kernel-params", "kernel_params", "kernelparams", "kernel-param", "kernel_param", "kernelparam", "boot-params", "boot_params", "bootparams", "iommu":

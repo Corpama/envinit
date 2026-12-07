@@ -77,36 +77,105 @@ func TestSaveGenerationPreservesExtrasBackupsAndNoop(t *testing.T) {
 	}
 }
 
-func TestRecoveryAtDirectoryRenameBoundaries(t *testing.T) {
-	for _, installed := range []bool{false, true} {
-		t.Run(map[bool]string{false: "old moved", true: "new installed"}[installed], func(t *testing.T) {
-			p := planningTestPaths(t)
-			putTestFile(t, p.Bundle, "old")
-			prefix := transactionPrefix(p.Directory)
-			tx := transaction{p.Directory, prefix + "-stage-test", prefix + "-backup-test", true}
-			putTestFile(t, filepath.Join(tx.Stage, "bundle.json"), "new")
-			data, _ := json.Marshal(tx)
-			putTestFile(t, prefix+".json", string(data))
-			if err := os.Rename(p.Directory, tx.Backup); err != nil {
-				t.Fatal(err)
-			}
-			if installed {
-				if err := os.Rename(tx.Stage, p.Directory); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := Recover(p); err != nil {
-				t.Fatal(err)
-			}
-			data, err := os.ReadFile(p.Bundle)
-			if err != nil || string(data) != "old" {
-				t.Fatal("old generation not restored")
-			}
-			pending, err := PendingTransaction(p)
-			if err != nil || pending {
-				t.Fatal("journal not cleared")
-			}
-		})
+func TestRecoveryRollsBackOnlyBeforeInstall(t *testing.T) {
+	t.Run("old moved", func(t *testing.T) {
+		p := planningTestPaths(t)
+		putTestFile(t, p.Bundle, "old")
+		prefix := transactionPrefix(p.Directory)
+		tx := transaction{Directory: p.Directory, Stage: prefix + "-stage-test", Backup: prefix + "-backup-test", HadOriginal: true, Phase: transactionPhasePrepared}
+		putTestFile(t, filepath.Join(tx.Stage, "bundle.json"), "new")
+		data, _ := json.Marshal(tx)
+		putTestFile(t, prefix+".json", string(data))
+		if err := os.Rename(p.Directory, tx.Backup); err != nil {
+			t.Fatal(err)
+		}
+		outcome, err := RecoverDetailed(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !outcome.RolledBack || outcome.Installed {
+			t.Fatalf("unexpected outcome: %#v", outcome)
+		}
+		data, err = os.ReadFile(p.Bundle)
+		if err != nil || string(data) != "old" {
+			t.Fatal("old generation not restored")
+		}
+		pending, err := PendingTransaction(p)
+		if err != nil || pending {
+			t.Fatal("journal not cleared")
+		}
+	})
+
+	t.Run("new installed", func(t *testing.T) {
+		p := planningTestPaths(t)
+		putTestFile(t, p.Bundle, "old")
+		prefix := transactionPrefix(p.Directory)
+		tx := transaction{Directory: p.Directory, Stage: prefix + "-stage-test", Backup: prefix + "-backup-test", HadOriginal: true, Phase: transactionPhasePrepared}
+		putTestFile(t, filepath.Join(tx.Stage, "bundle.json"), "new")
+		data, _ := json.Marshal(tx)
+		putTestFile(t, prefix+".json", string(data))
+		if err := os.Rename(p.Directory, tx.Backup); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tx.Stage, p.Directory); err != nil {
+			t.Fatal(err)
+		}
+		pending, phase, err := PendingTransactionPhase(p)
+		if err != nil || !pending || phase != transactionPhaseInstalled {
+			t.Fatalf("an installed generation must be reported as installed: pending=%v phase=%q err=%v", pending, phase, err)
+		}
+		outcome, err := RecoverDetailed(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if outcome.RolledBack || !outcome.Installed {
+			t.Fatalf("unexpected outcome: %#v", outcome)
+		}
+		// The installed generation must survive: rolling it back would silently
+		// replace planning that may already have been deployed.
+		data, err = os.ReadFile(p.Bundle)
+		if err != nil || string(data) != "new" {
+			t.Fatalf("installed generation was rolled back: %s %v", data, err)
+		}
+		previous, err := os.ReadFile(filepath.Join(tx.Backup, "bundle.json"))
+		if err != nil || string(previous) != "old" {
+			t.Fatalf("previous generation must stay available as a backup: %s %v", previous, err)
+		}
+		pending, err = PendingTransaction(p)
+		if err != nil || pending {
+			t.Fatal("journal not cleared")
+		}
+	})
+}
+
+func TestRewriteJournalMarksInstalledPhase(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "transaction.json")
+	tx := transaction{Directory: dir, Stage: filepath.Join(dir, "stage"), Backup: filepath.Join(dir, "backup"), HadOriginal: true, Phase: transactionPhasePrepared}
+	data, err := json.Marshal(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tx.Phase = transactionPhaseInstalled
+	if err := rewriteJournal(journal, tx); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored transaction
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Phase != transactionPhaseInstalled {
+		t.Fatalf("phase = %q, want %q", stored.Phase, transactionPhaseInstalled)
+	}
+	if stored.Backup != tx.Backup || stored.Stage != tx.Stage {
+		t.Fatalf("journal lost its paths: %#v", stored)
 	}
 }
 

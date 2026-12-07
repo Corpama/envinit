@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 )
 
 const networkTransactionFile = "/var/lib/envinit/network-transaction.json"
@@ -207,6 +209,7 @@ func (a *App) beginNetworkTransaction() error {
 		} else if !os.IsNotExist(err) {
 			return err
 		}
+		a.adoptDeferredNetworkRecord(tx)
 	}
 	if tx.Writes == nil {
 		tx.Writes = map[string]string{}
@@ -295,16 +298,14 @@ func (a *App) finishNetworkTransaction() error {
 	if tx.Next == nil {
 		return fmt.Errorf("network transaction has no prepared manifest")
 	}
-	if !a.Bundle.ApplyNetworkImmediately() {
-		tx.Phase = "awaiting-runtime"
-		a.logf("network files prepared; runtime convergence awaits reboot/apply")
-		return a.saveNetworkTransaction()
-	}
-	if err := a.verifyNetworkTopology(tx.Topology); err != nil {
-		return err
-	}
-	if err := a.verifyRetiredNetworkTopology(tx.Topology); err != nil {
-		return err
+	immediate := a.Bundle.ApplyNetworkImmediately()
+	if immediate {
+		if err := a.verifyNetworkTopology(tx.Topology); err != nil {
+			return err
+		}
+		if err := a.verifyRetiredNetworkTopology(tx.Topology); err != nil {
+			return err
+		}
 	}
 	for _, path := range []string{managementUdevFile, rdmaUdevFile} {
 		if digest := tx.Writes[path]; digest != "" {
@@ -325,15 +326,26 @@ func (a *App) finishNetworkTransaction() error {
 			return fmt.Errorf("network file %s changed before commit", path)
 		}
 	}
-	tx.Next.Topology = tx.Topology
-	tx.Next.Version = 2
-	if err := a.writeNetworkState(networkManifestFile, tx.Next); err != nil {
-		return err
+	if immediate {
+		tx.Next.Topology = tx.Topology
+		tx.Next.Version = 2
+		if err := a.writeNetworkState(networkManifestFile, tx.Next); err != nil {
+			return err
+		}
+		a.removeDeferredNetworkRecord()
+	} else {
+		// A deferred change is complete once its files are final. It must not
+		// stay behind as an unfinished transaction, and it must not claim live
+		// convergence that has not happened yet.
+		if err := a.writeDeferredNetworkRecord(tx); err != nil {
+			return err
+		}
+		a.logf("network files are final; runtime convergence awaits reboot (record: %s)", networkDeferredFile)
 	}
 	if err := os.Remove(a.targetPath(networkTransactionFile)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.Remove(a.targetPath("/run/envinit-network-changing")); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(a.targetPath(networkChangingSentinel)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	a.networkTransaction = nil
@@ -402,12 +414,39 @@ func (a *App) preflightNetworkFiles(bindings []interfaceBinding) error {
 	return a.saveNetworkTransaction()
 }
 
+// sweepNetplanValidationDirs removes validation directories left behind by an
+// interrupted run. Directories owned by a live process are kept.
+func sweepNetplanValidationDirs(base string) {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "netplan-validation-") {
+			continue
+		}
+		rest := strings.TrimPrefix(entry.Name(), "netplan-validation-")
+		pidText, _, found := strings.Cut(rest, "-")
+		if !found {
+			continue
+		}
+		if pid, err := strconv.Atoi(pidText); err == nil && pid > 0 && pid != os.Getpid() && processAlive(pid) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+	}
+}
+
 func (a *App) validateStagedNetplan(files map[string]string) error {
 	base := a.targetPath("/var/lib/envinit")
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		return err
 	}
-	root, err := os.MkdirTemp(base, "netplan-validation-")
+	// A killed validation leaves its directory behind, so stale entries are
+	// swept here and the owning pid is part of the name to keep a concurrent
+	// run's directory alive.
+	sweepNetplanValidationDirs(base)
+	root, err := os.MkdirTemp(base, fmt.Sprintf("netplan-validation-%d-", os.Getpid()))
 	if err != nil {
 		return err
 	}

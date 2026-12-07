@@ -43,6 +43,9 @@ func loadDelimited(path string) ([][]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read inventory: %w", err)
 	}
+	// Excel exports start with a UTF-8 BOM, which would otherwise turn the
+	// first header into an unknown column and hide the hostname requirement.
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	delimiter := detectDelimiter(data)
 	reader := csv.NewReader(bytes.NewReader(data))
 	reader.Comma = delimiter
@@ -103,6 +106,9 @@ func parseRows(rows [][]string) ([]spec.MachineRecord, error) {
 		if isBlankRow(row) {
 			continue
 		}
+		if err := validateRowWidth(len(rows[0]), row); err != nil {
+			return nil, fmt.Errorf("inventory row %d: %w", line+2, err)
+		}
 		record, err := rowToRecord(header, row)
 		if err != nil {
 			return nil, fmt.Errorf("inventory row %d: %w", line+2, err)
@@ -115,6 +121,21 @@ func parseRows(rows [][]string) ([]spec.MachineRecord, error) {
 		return nil, fmt.Errorf("inventory does not contain any usable records")
 	}
 	return out, nil
+}
+
+// validateRowWidth rejects a row that carries more values than the header has
+// columns. One stray comma shifts every following column, which would silently
+// plan the whole machine wrong.
+func validateRowWidth(headerWidth int, row []string) error {
+	if len(row) <= headerWidth {
+		return nil
+	}
+	for _, extra := range row[headerWidth:] {
+		if strings.TrimSpace(extra) != "" {
+			return fmt.Errorf("the row has %d values but the header has %d columns; one stray delimiter shifts every following column, fix the row and retry", len(row), headerWidth)
+		}
+	}
+	return nil
 }
 
 func rowToRecord(header map[int]string, row []string) (spec.MachineRecord, error) {

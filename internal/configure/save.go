@@ -53,34 +53,147 @@ func Lock(p Paths) (func(), error) {
 type transaction struct {
 	Directory, Stage, Backup string
 	HadOriginal              bool
+	// Phase is "prepared" until the new generation is installed and "installed"
+	// afterwards. Recovery must never roll an installed generation back: the
+	// planning files are already live and the target machines may already have
+	// been deployed from them.
+	Phase string
 }
 
+const (
+	transactionPhasePrepared  = "prepared"
+	transactionPhaseInstalled = "installed"
+)
+
+// Exported phases so the CLI can tell an operator whether recovery will roll
+// planning back or only clean up.
+const (
+	TransactionPhasePrepared  = transactionPhasePrepared
+	TransactionPhaseInstalled = transactionPhaseInstalled
+)
+
+// InstalledPendingError reports that the new generation is installed and only
+// the final bookkeeping failed. The caller must not treat it as a failed save
+// and must not roll anything back.
+type InstalledPendingError struct {
+	Journal string
+	Backup  string
+	Err     error
+}
+
+func (e *InstalledPendingError) Error() string {
+	return fmt.Sprintf("planning generation is installed; cleanup is pending at %s (run config --recover to finish it without rolling back): %v", e.Journal, e.Err)
+}
+
+func (e *InstalledPendingError) Unwrap() error { return e.Err }
+
 func PendingTransaction(p Paths) (bool, error) {
+	pending, _, err := PendingTransactionPhase(p)
+	return pending, err
+}
+
+// PendingTransactionPhase reports whether a transaction marker exists and in
+// which phase it stopped.
+func PendingTransactionPhase(p Paths) (bool, string, error) {
 	path := transactionPrefix(p.Directory) + ".json"
 	if err := RejectSymlinks(path); err != nil {
-		return false, err
+		return false, "", err
 	}
-	_, err := os.Stat(path)
+	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return false, nil
+		return false, "", nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, "", err
+	}
+	var tx transaction
+	if err := json.Unmarshal(data, &tx); err != nil {
+		// An unreadable marker is still a marker; treat it as prepared so the
+		// operator is asked to recover explicitly.
+		return true, transactionPhasePrepared, nil
+	}
+	phase := tx.Phase
+	if phase == "" {
+		phase = transactionPhasePrepared
+	}
+	if phase == transactionPhasePrepared && transactionLooksInstalled(tx) {
+		phase = transactionPhaseInstalled
+	}
+	return true, phase, nil
+}
+
+// transactionLooksInstalled inspects the directories themselves: once the new
+// generation is in place the staging directory no longer exists.
+func transactionLooksInstalled(tx transaction) bool {
+	if _, err := os.Stat(tx.Stage); err == nil {
+		return false
+	} else if !os.IsNotExist(err) {
+		return false
+	}
+	if _, err := os.Stat(tx.Directory); err != nil {
+		return false
+	}
+	if tx.HadOriginal {
+		if _, err := os.Stat(tx.Backup); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// RecoveryOutcome describes what a recovery did, so the CLI can tell an
+// operator whether planning was rolled back or only cleaned up.
+type RecoveryOutcome struct {
+	RolledBack bool
+	Installed  bool
+	Backup     string
 }
 
 // Recover rolls an interrupted generation back, and must be explicitly requested.
 func Recover(p Paths) error {
+	_, err := RecoverDetailed(p)
+	return err
+}
+
+// RecoverDetailed finishes an interrupted transaction. A generation that was
+// already installed is never rolled back: only the leftover marker and staging
+// directory are removed, and the previous generation stays available as a
+// backup.
+func RecoverDetailed(p Paths) (RecoveryOutcome, error) {
 	path := transactionPrefix(p.Directory) + ".json"
 	if err := RejectSymlinks(path); err != nil {
-		return err
+		return RecoveryOutcome{}, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return RecoveryOutcome{}, err
 	}
 	var tx transaction
 	if err := json.Unmarshal(data, &tx); err != nil {
-		return err
+		return RecoveryOutcome{}, err
 	}
+	if tx.Phase == transactionPhaseInstalled || transactionLooksInstalled(tx) {
+		outcome := RecoveryOutcome{Installed: true, Backup: tx.Backup}
+		if err := os.RemoveAll(tx.Stage); err != nil {
+			return outcome, err
+		}
+		if err := syncDirectory(filepath.Dir(p.Directory)); err != nil {
+			return outcome, err
+		}
+		if err := os.Remove(path); err != nil {
+			return outcome, err
+		}
+		return outcome, syncDirectory(filepath.Dir(p.Directory))
+	}
+	if err := rollbackPrepared(p, tx, path); err != nil {
+		return RecoveryOutcome{}, err
+	}
+	return RecoveryOutcome{RolledBack: true, Backup: tx.Backup}, nil
+}
+
+// rollbackPrepared restores the generation that was live before the interrupted
+// save started.
+func rollbackPrepared(p Paths, tx transaction, path string) error {
 	prefix := transactionPrefix(p.Directory)
 	if tx.Directory != p.Directory || !strings.HasPrefix(tx.Stage, prefix+"-stage-") || !strings.HasPrefix(tx.Backup, prefix+"-backup-") || filepath.Dir(tx.Stage) != filepath.Dir(p.Directory) || filepath.Dir(tx.Backup) != filepath.Dir(p.Directory) {
 		return fmt.Errorf("invalid transaction paths in %s", path)
@@ -248,7 +361,7 @@ func Save(p Paths, files map[string][]byte, expected string) (string, error) {
 	if err := os.Remove(backup); err != nil {
 		return "", err
 	}
-	tx := transaction{p.Directory, stage, backup, hadOriginal}
+	tx := transaction{Directory: p.Directory, Stage: stage, Backup: backup, HadOriginal: hadOriginal, Phase: transactionPhasePrepared}
 	data, err := json.Marshal(tx)
 	if err != nil {
 		return "", err
@@ -296,19 +409,53 @@ func Save(p Paths, files map[string][]byte, expected string) (string, error) {
 		_ = os.Remove(journal)
 		return "", err
 	}
+	// The generation is live from here on. Mark it before the final bookkeeping
+	// so a failure below can never be mistaken for "nothing was installed".
+	installed := tx
+	installed.Phase = transactionPhaseInstalled
+	if err := rewriteJournal(journal, installed); err != nil {
+		// Evidence on disk still identifies an installed generation; recovery
+		// therefore refuses to roll back even without the marker.
+		_ = err
+	}
 	if err := syncDirectory(filepath.Dir(p.Directory)); err != nil {
-		return "", fmt.Errorf("generation installed, transaction pending at %s: %w", journal, err)
+		return backup, &InstalledPendingError{Journal: journal, Backup: backup, Err: err}
 	}
 	if err := os.Remove(journal); err != nil {
-		return "", err
+		return backup, &InstalledPendingError{Journal: journal, Backup: backup, Err: err}
 	}
 	if err := syncDirectory(filepath.Dir(p.Directory)); err != nil {
-		return "", err
+		return backup, &InstalledPendingError{Journal: journal, Backup: backup, Err: err}
 	}
 	if !hadOriginal {
 		backup = ""
 	}
 	return backup, nil
+}
+
+// rewriteJournal replaces the transaction marker atomically.
+func rewriteJournal(journal string, tx transaction) error {
+	data, err := json.Marshal(tx)
+	if err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(journal), filepath.Base(journal)+"-")
+	if err != nil {
+		return err
+	}
+	name := temp.Name()
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	defer os.Remove(name)
+	if err := writeSynced(name, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(name, journal); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(journal))
 }
 
 func syncTreeDirectories(root string) error {

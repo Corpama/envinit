@@ -18,6 +18,10 @@ type TemplateTable struct {
 	Header   []string
 	Rows     [][]string
 	Warnings []string
+	// Legacy marks a table that came from the deprecated host_id schema. Saving
+	// such a table changes how the deployment loader derives NIC names and
+	// addresses, so the editor has to announce the migration before writing.
+	Legacy bool
 }
 
 func LoadTemplate(path, sheet string) (*TemplateTable, error) {
@@ -73,6 +77,7 @@ func templateRows(rows [][]string) (*TemplateTable, error) {
 		name := PlanningColumnName(raw)
 		if name == "host_id" {
 			name = "hostname"
+			t.Legacy = true
 		}
 		if name != raw {
 			t.Warnings = append(t.Warnings, fmt.Sprintf("inventory column %s -> %s", raw, name))

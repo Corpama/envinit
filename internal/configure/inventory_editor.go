@@ -48,7 +48,7 @@ func InitializeInventory(bundle []byte, source *inventory.TemplateTable, values 
 			return nil, fmt.Errorf("unsupported inventory initialization field %s", key)
 		}
 	}
-	table := &inventory.TemplateTable{Warnings: append([]string(nil), source.Warnings...)}
+	table := &inventory.TemplateTable{Legacy: source.Legacy, Warnings: append([]string(nil), source.Warnings...)}
 	indices := []int{}
 	for i, column := range source.Header {
 		if inventorySlot(column) > slots {

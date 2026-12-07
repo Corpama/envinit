@@ -308,8 +308,8 @@ func TestInventoryInitializationControls(t *testing.T) {
 	}
 }
 
-func TestInventoryInitializationLinksManagementTargetName(t *testing.T) {
-	table, err := inventory.ParseTemplate([]byte("hostname,mgmt_mode,mgmt_target_name,mgmt_iface1\nnode-a,bond,bond0,eth0\nnode-b,bond,bond0,eth1\nnode-c,single,eth0,eth0\n"))
+func TestInventoryInitializationFillsOnlyEmptyManagementTarget(t *testing.T) {
+	table, err := inventory.ParseTemplate([]byte("hostname,mgmt_mode,mgmt_target_name,mgmt_iface1\nnode-a,bond,bond0,eth0\nnode-b,bond,,eth1\nnode-c,single,eth0,eth0\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,26 +320,35 @@ func TestInventoryInitializationLinksManagementTargetName(t *testing.T) {
 	}
 	target := columnIndex(table, "mgmt_target_name")
 	iface := columnIndex(table, "mgmt_iface1")
-	for row := 0; row < 2; row++ {
-		if table.Rows[row][target] != "bond10" {
-			t.Fatalf("row %d target was not linked: %#v", row, table.Rows[row])
-		}
+	// A machine that already has its own target keeps it; only the empty cell is
+	// filled with the new shared value.
+	if table.Rows[0][target] != "bond0" {
+		t.Fatalf("a filled management target was overwritten: %#v", table.Rows[0])
 	}
-	if table.Rows[0][iface] != "eth0" || table.Rows[1][iface] != "eth1" || table.Rows[2][target] != "bond10" {
-		t.Fatalf("management interface/target linkage was incorrect: %#v", table.Rows)
+	if table.Rows[1][target] != "bond10" {
+		t.Fatalf("an empty management target was not filled: %#v", table.Rows[1])
+	}
+	if table.Rows[2][target] != "eth0" {
+		t.Fatalf("single-mode target was overwritten: %#v", table.Rows[2])
+	}
+	if table.Rows[0][iface] != "eth0" || table.Rows[1][iface] != "eth1" {
+		t.Fatalf("management interface was modified: %#v", table.Rows)
+	}
+	if !strings.Contains(m.status, "保持原值") {
+		t.Fatalf("status must report the kept cells, got %q", m.status)
 	}
 
 	m.initial = map[string]string{"mgmt_mode": "single", "mgmt_target_name": "eth0"}
 	if !m.initialize(map[string]string{"mgmt_mode": "single", "mgmt_target_name": "eth1"}, configure.InventorySlots(table), "mgmt_target_name") {
 		t.Fatalf("single management target update failed: %s", m.status)
 	}
-	if table.Rows[2][target] != "eth1" || table.Rows[2][iface] != "eth1" {
-		t.Fatalf("single management target did not follow interface: %#v", table.Rows[2])
+	if table.Rows[2][target] != "eth0" || table.Rows[2][iface] != "eth0" {
+		t.Fatalf("a filled single-mode row must keep its own target: %#v", table.Rows[2])
 	}
 }
 
-func TestInventoryInitializationLinksManagementPrefixAndGateway(t *testing.T) {
-	table, err := inventory.ParseTemplate([]byte("hostname,mgmt_mode,mgmt_target_name,mgmt_ip,mgmt_prefix,mgmt_gateway\nnode-a,bond,bond0,10.0.0.2,26,10.0.0.1\nnode-b,bond,bond0,10.0.0.3,26,10.0.0.1\n"))
+func TestInventoryInitializationFillsOnlyEmptyPrefixAndGateway(t *testing.T) {
+	table, err := inventory.ParseTemplate([]byte("hostname,mgmt_mode,mgmt_target_name,mgmt_ip,mgmt_prefix,mgmt_gateway\nnode-a,bond,bond0,10.0.0.2,26,10.0.0.1\nnode-b,bond,bond0,10.0.0.3,,\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,10 +370,11 @@ func TestInventoryInitializationLinksManagementPrefixAndGateway(t *testing.T) {
 	}
 	prefix := columnIndex(table, "mgmt_prefix")
 	gateway := columnIndex(table, "mgmt_gateway")
-	for row, cells := range table.Rows {
-		if cells[prefix] != "24" || cells[gateway] != "10.0.0.254" {
-			t.Fatalf("row %d management network was not linked: %#v", row, cells)
-		}
+	if table.Rows[0][prefix] != "26" || table.Rows[0][gateway] != "10.0.0.1" {
+		t.Fatalf("a filled management network was overwritten: %#v", table.Rows[0])
+	}
+	if table.Rows[1][prefix] != "24" || table.Rows[1][gateway] != "10.0.0.254" {
+		t.Fatalf("empty management network cells were not filled: %#v", table.Rows[1])
 	}
 }
 

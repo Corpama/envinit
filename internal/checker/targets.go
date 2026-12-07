@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strings"
 
 	"envinit/internal/spec"
@@ -19,6 +20,9 @@ func ResolveDiscoveryTargets(records []spec.MachineRecord, hostInputs []string) 
 }
 
 func resolveTargets(records []spec.MachineRecord, hostInputs []string, requireInventoryMgmtIP bool) ([]Target, error) {
+	if err := validateUniqueInventoryHostNames(records); err != nil {
+		return nil, err
+	}
 	var targets []Target
 	seen := map[string]bool{}
 	for _, raw := range hostInputs {
@@ -137,6 +141,64 @@ func parseTargetInput(input string) (identity, endpoint string, explicit bool, e
 
 func targetControlAddress(target Target) string {
 	return firstNonEmpty(target.ControlAddress, target.Address)
+}
+
+// targetKey is the identity used to index every per-host result map. Host names
+// can repeat across an inventory, so the control address (the address the check
+// actually talks to) is the key; two machines can never share it.
+func targetKey(target Target) string {
+	if address := strings.TrimSpace(targetControlAddress(target)); address != "" {
+		return strings.ToLower(address)
+	}
+	// Only reachable for targets that carry no address at all (unit tests and
+	// dry-run fixtures); duplicate host names are rejected before any run.
+	return "name:" + strings.ToLower(strings.TrimSpace(target.Name))
+}
+
+// validateUniqueInventoryHostNames refuses an inventory that gives two different
+// machines the same host name or host id. Every result table, counter snapshot
+// and speed baseline is indexed per host, so duplicates silently cross-wire
+// results between machines; failing early is the only safe behavior.
+func validateUniqueInventoryHostNames(records []spec.MachineRecord) error {
+	type seenEntry struct {
+		label string
+		index int
+	}
+	byHostname := map[string][]seenEntry{}
+	byHostID := map[string][]seenEntry{}
+	for index, record := range records {
+		label := firstNonEmpty(strings.TrimSpace(record.MgmtIP), fmt.Sprintf("row %d", index+1))
+		if hostname := strings.ToLower(strings.TrimSpace(record.Hostname)); hostname != "" {
+			byHostname[hostname] = append(byHostname[hostname], seenEntry{label: label, index: index})
+		}
+		if hostID := strings.ToLower(strings.TrimSpace(record.HostID)); hostID != "" {
+			byHostID[hostID] = append(byHostID[hostID], seenEntry{label: label, index: index})
+		}
+	}
+	var duplicates []string
+	for field, seen := range map[string]map[string][]seenEntry{"hostname": byHostname, "host_id": byHostID} {
+		names := make([]string, 0, len(seen))
+		for name := range seen {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			entries := seen[name]
+			if len(entries) < 2 {
+				continue
+			}
+			labels := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				labels = append(labels, entry.label)
+			}
+			duplicates = append(duplicates, fmt.Sprintf("%s %q is used by %d inventory rows (%s)", field, name, len(entries), strings.Join(labels, ", ")))
+		}
+	}
+	if len(duplicates) == 0 {
+		return nil
+	}
+	sort.Strings(duplicates)
+	return fmt.Errorf("inventory contains duplicate host identities; results are indexed per host and would cross-wire:\n  %s", strings.Join(duplicates, "\n  "))
 }
 
 func matchesRecord(record spec.MachineRecord, input string) bool {

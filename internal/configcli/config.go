@@ -17,20 +17,64 @@ import (
 	"github.com/charmbracelet/x/term"
 )
 
-func Run(command string, args []string) error {
+// options holds the config subcommand flags.
+type options struct {
+	project        string
+	bundlePath     string
+	invPath        string
+	bundleTemplate string
+	invTemplate    string
+	sheet          string
+	checkOnly      bool
+	plain          bool
+	yes            bool
+	replace        bool
+	migrateLegacy  bool
+	save           string
+	recover        bool
+}
+
+// FlagSet returns the flag set of the config subcommand so the parent CLI can
+// generate its usage text from the real flags.
+func FlagSet(command string) *flag.FlagSet {
+	fs, _ := newFlagSet(command)
+	return fs
+}
+
+func newFlagSet(command string) (*flag.FlagSet, *options) {
 	fs := flag.NewFlagSet(command+" config", flag.ContinueOnError)
-	project := fs.String("project", "", "Project directory (defaults to current directory/planning)")
-	bundlePath := fs.String("bundle", "", "Bundle path in the planning directory")
-	invPath := fs.String("inventory", "", "Inventory path; XLSX/TSV/TXT is imported to inventory.csv in the same directory")
-	bundleTemplate := fs.String("bundle-template", "", "Bundle template used when missing, or with --replace")
-	invTemplate := fs.String("inventory-template", "", "External inventory template/import (CSV/TSV/TXT/XLSX)")
-	sheet := fs.String("sheet", "", "XLSX sheet (default: first)")
-	checkOnly := fs.Bool("check-only", false, "Read-only template validation and normalized CSV suggestion")
-	plain := fs.Bool("plain", false, "Use text prompts and preview")
-	yes := fs.Bool("yes", false, "Confirm save without interactive review; validation still applies")
-	replace := fs.Bool("replace", false, "Explicitly select supplied templates over existing planning; originals are backed up")
-	save := fs.String("save", "both", "Save both, bundle, or inventory")
-	recover := fs.Bool("recover", false, "Explicitly recover an interrupted planning transaction and exit")
+	opts := &options{}
+	fs.StringVar(&opts.project, "project", "", "Project directory (defaults to current directory/planning)")
+	fs.StringVar(&opts.bundlePath, "bundle", "", "Bundle path in the planning directory")
+	fs.StringVar(&opts.invPath, "inventory", "", "Inventory path; XLSX/TSV/TXT is imported to inventory.csv in the same directory")
+	fs.StringVar(&opts.bundleTemplate, "bundle-template", "", "Bundle template used when missing, or with --replace")
+	fs.StringVar(&opts.invTemplate, "inventory-template", "", "External inventory template/import (CSV/TSV/TXT/XLSX)")
+	fs.StringVar(&opts.sheet, "sheet", "", "XLSX sheet (default: first)")
+	fs.BoolVar(&opts.checkOnly, "check-only", false, "Read-only template validation and normalized CSV suggestion")
+	fs.BoolVar(&opts.plain, "plain", false, "Use text prompts and preview")
+	fs.BoolVar(&opts.yes, "yes", false, "Confirm save without interactive review; validation still applies")
+	fs.BoolVar(&opts.replace, "replace", false, "Explicitly select supplied templates over existing planning; originals are backed up")
+	fs.BoolVar(&opts.migrateLegacy, "migrate-legacy", false, "Allow a non-interactive save that migrates a deprecated host_id inventory to the modern schema")
+	fs.StringVar(&opts.save, "save", "both", "Save both, bundle, or inventory")
+	fs.BoolVar(&opts.recover, "recover", false, "Explicitly recover an interrupted planning transaction and exit")
+	return fs, opts
+}
+
+func Run(command string, args []string) error {
+	fs, opts := newFlagSet(command)
+	project := &opts.project
+	bundlePath := &opts.bundlePath
+	invPath := &opts.invPath
+	bundleTemplate := &opts.bundleTemplate
+	invTemplate := &opts.invTemplate
+	sheet := &opts.sheet
+	checkOnly := &opts.checkOnly
+	plain := &opts.plain
+	yes := &opts.yes
+	replace := &opts.replace
+	migrateLegacy := &opts.migrateLegacy
+	save := &opts.save
+	recover := &opts.recover
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -57,7 +101,7 @@ func Run(command string, args []string) error {
 		}
 		defer unlock()
 	}
-	pending, err := configure.PendingTransaction(p)
+	pending, phase, err := configure.PendingTransactionPhase(p)
 	if err != nil {
 		return err
 	}
@@ -66,13 +110,21 @@ func Run(command string, args []string) error {
 			fmt.Fprintln(os.Stdout, "没有待恢复的事务。")
 			return nil
 		}
-		if err := configure.Recover(p); err != nil {
+		outcome, err := configure.RecoverDetailed(p)
+		if err != nil {
 			return err
+		}
+		if outcome.Installed {
+			fmt.Fprintf(os.Stdout, "已清理残留标记；新规划已经安装，没有回滚。旧规划备份：%s\n", outcome.Backup)
+			return nil
 		}
 		fmt.Fprintln(os.Stdout, "已恢复旧规划；请重新运行 config 检查。")
 		return nil
 	}
 	if pending {
+		if phase == configure.TransactionPhaseInstalled {
+			return fmt.Errorf("新规划已安装，只剩清理标记未完成；运行 config --recover 只会清理残留，不会回滚已安装的规划")
+		}
 		return fmt.Errorf("interrupted planning transaction; inspect backups and run config with the same paths and --recover")
 	}
 	var snapshot, cachedBundle, cachedInventory, profile string
@@ -106,6 +158,14 @@ func Run(command string, args []string) error {
 			if answer != "" {
 				return "", fmt.Errorf("expected Enter or replace")
 			}
+		}
+		if exists && explicit != "" && !*replace && !interactive {
+			// Silently keeping the old file would ignore an explicit instruction.
+			if *checkOnly {
+				fmt.Fprintf(os.Stdout, "%s 已存在: %s；只读模式下沿用旧文件，未使用模板 %s。\n", kind, target, explicit)
+				return target, nil
+			}
+			return "", fmt.Errorf("%s 已存在: %s；指定了模板 %s 但没有 --replace。非交互模式不会静默沿用旧文件：请去掉模板参数，或加 --replace 明确替换（原文件会保留备份）", kind, target, explicit)
 		}
 		if exists && (!*replace || explicit == "") {
 			return target, nil
@@ -174,6 +234,9 @@ func Run(command string, args []string) error {
 	if err != nil {
 		return err
 	}
+	// The deprecated host_id schema is tracked on the loaded source: parsing the
+	// generated CSV again would already look modern.
+	legacySource := table.Legacy
 	originalBundle, err := readConfigOptional(p.Bundle)
 	if err != nil {
 		return err
@@ -193,7 +256,7 @@ func Run(command string, args []string) error {
 			return err
 		}
 		if *checkOnly {
-			fmt.Fprint(os.Stdout, sources, t.Report(), configure.Diff(p.Bundle, originalBundle, t.BundleJSON, true))
+			fmt.Fprint(os.Stdout, sources, t.Report(), configure.Diff(p.Bundle, originalBundle, t.ExplicitBundleJSON, true))
 			fmt.Fprintln(os.Stdout, "\n规范化 CSV 建议（只读，未保存）:\n"+string(t.InventoryCSV))
 			return nil
 		}
@@ -266,7 +329,9 @@ func Run(command string, args []string) error {
 				*save = answer
 			}
 		}
-		finalBundle, finalInventory := t.BundleJSON, t.InventoryCSV
+		// Save only what the operator actually set: materializing every default
+		// would freeze them into the project and drop legacy compatibility fields.
+		finalBundle, finalInventory := t.ExplicitBundleJSON, t.InventoryCSV
 		if *save == "bundle" {
 			for _, info := range t.Info {
 				if strings.Contains(info, "<- legacy defaults:") {
@@ -291,6 +356,23 @@ func Run(command string, args []string) error {
 		}
 		if err := final.InspectMaterials(p.Project); err != nil {
 			return err
+		}
+		if *save != "bundle" {
+			migration := configure.DetectLegacyMigration(legacySource, finalTable)
+			if !migration.Empty() {
+				if interactive {
+					answer, err := ui.ask("输入 migrate 确认迁移老格式；其他输入取消", migration.Describe())
+					if err != nil {
+						return err
+					}
+					if answer != "migrate" {
+						fmt.Fprintln(os.Stdout, "已取消：没有迁移老格式，规划未改动。")
+						return nil
+					}
+				} else if !*migrateLegacy {
+					return fmt.Errorf("保存会把老格式（host_id）清单迁移为新格式，网卡名和自动推导字段会变化；确认请加 --migrate-legacy，或在交互模式下逐项确认：\n%s", migration.Describe())
+				}
+			}
 		}
 		review := sources + "\n" + final.Report() + "\n备份：原目录作为独立备份保留；无变化不生成备份。\n"
 		files := map[string][]byte{}
@@ -320,6 +402,17 @@ func Run(command string, args []string) error {
 			fmt.Fprint(os.Stdout, review)
 		}
 		backup, err := configure.Save(p, files, snapshot)
+		var installedPending *configure.InstalledPendingError
+		if errors.As(err, &installedPending) {
+			// The generation is live; only the final bookkeeping failed. Rolling
+			// back here would replace planning the machines may already use.
+			fmt.Fprintf(os.Stdout, "\nWARN 新规划已安装，只有收尾清理未完成：%v\n", installedPending.Err)
+			if installedPending.Backup != "" {
+				fmt.Fprintln(os.Stdout, "备份:", installedPending.Backup)
+			}
+			fmt.Fprintln(os.Stdout, "运行 config --recover 可清理残留标记，不会回滚已安装的规划。")
+			return err
+		}
 		if err != nil {
 			return err
 		}

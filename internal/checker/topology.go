@@ -38,7 +38,7 @@ func resolveXDRTopologyGroups(opts Options, targets []Target, groupsByTarget res
 
 	resolved := resolvedRDMAGroups{}
 	for _, target := range targets {
-		groups := append([]spec.CheckRDMAGroup(nil), groupsByTarget[target.Name]...)
+		groups := append([]spec.CheckRDMAGroup(nil), groupsByTarget[targetKey(target)]...)
 		output, err := runDiscoveryCommand(opts, target, "xpu-smi topo -m")
 		if err != nil {
 			return nil, fmt.Errorf("resolve xdr topology for %s: %w", target.Name, err)
@@ -47,9 +47,13 @@ func resolveXDRTopologyGroups(opts Options, targets []Target, groupsByTarget res
 		if err != nil {
 			return nil, fmt.Errorf("resolve xdr topology for %s: %w", target.Name, err)
 		}
-		groups, assignments, err := assignXPUOffsetsByTopology(groups, topology)
+		groups, assignments, warnings, err := assignXPUOffsetsByTopology(groups, topology)
 		if err != nil {
 			return nil, fmt.Errorf("resolve xdr topology for %s: %w", target.Name, err)
+		}
+		for _, warning := range warnings {
+			fmt.Fprintf(opts.Output, "WARN xdr topology %s: %s\n", target.Name, warning)
+			opts.warnf("xdr topology %s: %s", target.Name, warning)
 		}
 		for idx, group := range groups {
 			fmt.Fprintf(opts.Output, "INFO xdr topology: %s rdma%d ib_device=%s xpus=%s offsets=%s\n",
@@ -62,7 +66,7 @@ func resolveXDRTopologyGroups(opts Options, targets []Target, groupsByTarget res
 				}
 			}
 		}
-		resolved[target.Name] = groups
+		resolved[targetKey(target)] = groups
 	}
 	return resolved, nil
 }
@@ -181,19 +185,52 @@ func isDirectIBDeviceHeader(value string) bool {
 	return hasDigit
 }
 
-func assignXPUOffsetsByTopology(groups []spec.CheckRDMAGroup, topology xpuTopology) ([]spec.CheckRDMAGroup, map[int][]int, error) {
+// assignXPUOffsetsByTopology maps every XPU to exactly one RDMA group. It
+// returns warnings for the cases that used to be resolved silently: a tie
+// between equally close groups, and manually configured offsets that are kept
+// instead of being overwritten. A link that cannot be recognized, or an XPU that
+// would end up unassigned, is an error: dropping it would quietly test a
+// different mapping than the operator sees.
+func assignXPUOffsetsByTopology(groups []spec.CheckRDMAGroup, topology xpuTopology) ([]spec.CheckRDMAGroup, map[int][]int, []string, error) {
 	deviceToNIC := map[string]string{}
 	for nic, device := range topology.NICDevices {
 		deviceToNIC[strings.TrimSpace(device)] = nic
 	}
 	groupNICs := make([]string, len(groups))
+	manual := make([]bool, len(groups))
+	// XPUs already claimed by a manually configured group must not be handed to
+	// a second group as well: two streams would then drive the same card.
+	claimed := map[int]bool{}
+	var warnings []string
 	for idx, group := range groups {
 		device := strings.TrimSpace(group.IBDevice)
 		nic, ok := deviceToNIC[device]
 		if !ok {
-			return nil, nil, fmt.Errorf("ib device %s is absent from xpu-smi topology NIC columns/mapping", device)
+			return nil, nil, nil, fmt.Errorf("ib device %s is absent from xpu-smi topology NIC columns/mapping", device)
 		}
 		groupNICs[idx] = nic
+		if len(group.XPUOffsets) > 0 {
+			// Explicitly configured offsets win in a real run exactly as they do
+			// in the preview, so preview and execution test the same mapping.
+			manual[idx] = true
+			if groups[idx].XPUTopologyLinks == nil {
+				groups[idx].XPUTopologyLinks = map[string]string{}
+			}
+			for _, offset := range group.XPUOffsets {
+				trimmed := strings.TrimSpace(offset)
+				xpu, ok := xpuIndexForMmapOffset(trimmed)
+				if !ok {
+					warnings = append(warnings, fmt.Sprintf("rdma%d ib_device=%s has manual xpu_offset %s that does not map to an XPU index; it is used as configured", idx+1, device, trimmed))
+					continue
+				}
+				claimed[xpu] = true
+				if link, ok := topology.Links[xpu][nic]; ok {
+					groups[idx].XPUTopologyLinks[trimmed] = strings.ToUpper(strings.TrimSpace(link))
+				}
+			}
+			warnings = append(warnings, fmt.Sprintf("rdma%d ib_device=%s keeps the manually configured xpu_offsets %s", idx+1, device, strings.Join(group.XPUOffsets, ",")))
+			continue
+		}
 		groups[idx].XPUOffsets = nil
 		groups[idx].XPUTopologyLinks = map[string]string{}
 	}
@@ -205,12 +242,22 @@ func assignXPUOffsetsByTopology(groups []spec.CheckRDMAGroup, topology xpuTopolo
 	}
 	sort.Ints(xpuIndexes)
 	for _, xpu := range xpuIndexes {
+		if claimed[xpu] {
+			continue
+		}
 		bestRank := int(^uint(0) >> 1)
 		var closest []int
 		for groupIndex, nic := range groupNICs {
-			rank, ok := topologyLinkRank(topology.Links[xpu][nic])
-			if !ok {
+			if manual[groupIndex] {
 				continue
+			}
+			raw := strings.TrimSpace(topology.Links[xpu][nic])
+			if raw == "" {
+				continue
+			}
+			rank, ok := topologyLinkRank(raw)
+			if !ok {
+				return nil, nil, nil, fmt.Errorf("xpu%d link to %s (%s) is %q, which is not a recognized topology link class (PIX/PXB/PHB/NODE/SYS)", xpu, nic, strings.TrimSpace(groups[groupIndex].IBDevice), raw)
 			}
 			if rank < bestRank {
 				bestRank = rank
@@ -219,20 +266,45 @@ func assignXPUOffsetsByTopology(groups []spec.CheckRDMAGroup, topology xpuTopolo
 				closest = append(closest, groupIndex)
 			}
 		}
-		for _, groupIndex := range closest {
-			offset := xdrMmapOffsetForXPU(xpu)
-			link := strings.ToUpper(strings.TrimSpace(topology.Links[xpu][groupNICs[groupIndex]]))
-			groups[groupIndex].XPUOffsets = append(groups[groupIndex].XPUOffsets, offset)
-			groups[groupIndex].XPUTopologyLinks[offset] = link
-			assignments[groupIndex] = append(assignments[groupIndex], xpu)
+		if len(closest) == 0 {
+			return nil, nil, nil, fmt.Errorf("xpu%d has no recognized link to any configured RDMA group; it would be dropped from the test", xpu)
 		}
+		if len(closest) > 1 {
+			names := make([]string, 0, len(closest))
+			for _, groupIndex := range closest {
+				names = append(names, fmt.Sprintf("rdma%d(%s)", groupIndex+1, groupNICs[groupIndex]))
+			}
+			// A tie must go to exactly one group: assigning the same XPU to two
+			// groups would let two streams drive one card at the same time.
+			warnings = append(warnings, fmt.Sprintf("xpu%d is equally close to %d RDMA groups (%s); assigning it to rdma%d(%s) only", xpu, len(closest), strings.Join(names, ", "), closest[0]+1, groupNICs[closest[0]]))
+		}
+		groupIndex := closest[0]
+		offset := xdrMmapOffsetForXPU(xpu)
+		link := strings.ToUpper(strings.TrimSpace(topology.Links[xpu][groupNICs[groupIndex]]))
+		groups[groupIndex].XPUOffsets = append(groups[groupIndex].XPUOffsets, offset)
+		groups[groupIndex].XPUTopologyLinks[offset] = link
+		assignments[groupIndex] = append(assignments[groupIndex], xpu)
 	}
-	for _, group := range groups {
+	for idx, group := range groups {
 		if len(group.XPUOffsets) == 0 {
-			return nil, nil, fmt.Errorf("ib device %s has no closest XPU in topology", group.IBDevice)
+			return nil, nil, nil, fmt.Errorf("ib device %s has no closest XPU in topology", group.IBDevice)
 		}
+		_ = idx
 	}
-	return groups, assignments, nil
+	return groups, assignments, warnings, nil
+}
+
+// xpuIndexForMmapOffset reverses xdrMmapOffsetForXPU so manually configured
+// offsets can still be matched against the topology matrix.
+func xpuIndexForMmapOffset(offset string) (int, bool) {
+	value, err := strconv.ParseUint(strings.TrimSpace(offset), 0, 64)
+	if err != nil {
+		return 0, false
+	}
+	if value&(1<<60-1) != xdrMmapOffsetBase {
+		return 0, false
+	}
+	return int(value >> 60), true
 }
 
 func topologyLinkRank(link string) (int, bool) {

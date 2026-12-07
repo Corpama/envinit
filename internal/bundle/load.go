@@ -29,7 +29,9 @@ func Load(path string) (spec.Bundle, error) {
 	for _, warning := range bundle.Warnings {
 		fmt.Fprintln(os.Stderr, "WARN", warning)
 	}
-	applyDetectedPlatformDefaults(&bundle, defaultPlatformDetector())
+	if err := applyDetectedPlatformDefaults(&bundle, defaultPlatformDetector()); err != nil {
+		return spec.Bundle{}, err
+	}
 	bundle.ApplyDefaults()
 	if err := bundle.Validate(); err != nil {
 		return spec.Bundle{}, err

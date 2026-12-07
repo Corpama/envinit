@@ -14,11 +14,15 @@ import (
 )
 
 type Template struct {
-	Bundle                   spec.Bundle
-	Table                    *inventory.TemplateTable
-	BundleJSON, InventoryCSV []byte
-	Pending, Review, Info    []string
-	Machines                 []spec.MachineConfig
+	Bundle spec.Bundle
+	Table  *inventory.TemplateTable
+	// BundleJSON is the fully defaulted bundle, used for validation and
+	// reporting. ExplicitBundleJSON is what gets written: only the fields the
+	// operator actually set, so a later tool upgrade can still change defaults
+	// and legacy compatibility fields survive a save.
+	BundleJSON, ExplicitBundleJSON, InventoryCSV []byte
+	Pending, Review, Info                        []string
+	Machines                                     []spec.MachineConfig
 }
 
 // PrepareTemplate validates supplied values independently of completeness.
@@ -280,6 +284,10 @@ func PrepareTemplate(data []byte, table *inventory.TemplateTable) (*Template, er
 		return nil, err
 	}
 	t.BundleJSON = append(t.BundleJSON, '\n')
+	t.ExplicitBundleJSON, err = explicitBundleJSON(data)
+	if err != nil {
+		return nil, err
+	}
 	t.InventoryCSV = t.Table.CSV()
 	sort.Strings(t.Review)
 	return t, nil
@@ -364,6 +372,45 @@ func validateTemplatePolicies(b spec.Bundle) error {
 	case "none", "soft", "reboot", "shutdown", "off", "power_off", "poweroff", "cycle", "power_cycle", "reset", "on", "power_on", "status":
 	default:
 		return fmt.Errorf("invalid post_power_action %q", b.PostPowerAction.Action)
+	}
+	return nil
+}
+
+// validateAddress is the per-cell form of the shared inventory rules; it is
+// used while editing a template row, before a full record exists.
+func validateAddress(ip, prefix, gw, label string) error {
+	if ip == "" || prefix == "" || gw == "" {
+		return fmt.Errorf("%s: IP, prefix and gateway must be explicitly planned", label)
+	}
+	p, err := strconv.Atoi(prefix)
+	if err != nil || p < 1 || p > 31 {
+		return fmt.Errorf("%s: use IPv4 prefix 1..31; /32 requires a separate routing plan", label)
+	}
+	a, g := net.ParseIP(ip).To4(), net.ParseIP(gw).To4()
+	if a == nil || g == nil || !net.IP(g).IsGlobalUnicast() || net.IP(g).IsLoopback() {
+		return fmt.Errorf("%s: invalid IPv4 address or gateway", label)
+	}
+	n := &net.IPNet{IP: a.Mask(net.CIDRMask(p, 32)), Mask: net.CIDRMask(p, 32)}
+	if !n.Contains(g) || a.Equal(g) {
+		return fmt.Errorf("%s: gateway must be a distinct address in %s", label, n)
+	}
+	for _, v := range []net.IP{a, g} {
+		if p == 31 {
+			break
+		}
+		network := true
+		broadcast := true
+		for i := 0; i < 4; i++ {
+			if v[i]&^n.Mask[i] != 0 {
+				network = false
+			}
+			if v[i]|n.Mask[i] != 255 {
+				broadcast = false
+			}
+		}
+		if network || broadcast {
+			return fmt.Errorf("%s: network/broadcast address cannot be used", label)
+		}
 	}
 	return nil
 }

@@ -3,7 +3,6 @@ package configure
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -161,10 +160,6 @@ func PolicyCategories(data PolicyEditorData) []string {
 	return categories
 }
 
-func sortPolicyStageRows(rows []PolicyEditorRow) {
-	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Path < rows[j].Path })
-}
-
 func EditPolicy(data []byte, path, value string) ([]byte, error) {
 	allowed := false
 	for _, field := range PolicyFields {
@@ -219,23 +214,4 @@ func EditPolicy(data []byte, path, value string) ([]byte, error) {
 		return nil, err
 	}
 	return result, nil
-}
-
-func PolicySummary(data []byte) string {
-	var root map[string]any
-	_ = json.Unmarshal(data, &root)
-	var out strings.Builder
-	for _, field := range PolicyFields {
-		var value any = root
-		for _, part := range strings.Split(field, ".") {
-			object, _ := value.(map[string]any)
-			value = object[part]
-		}
-		encoded, _ := json.Marshal(value)
-		if strings.Contains(field, "options") {
-			encoded = []byte("[redacted; edit with a JSON array]")
-		}
-		fmt.Fprintf(&out, "%s = %s\n", field, encoded)
-	}
-	return out.String()
 }

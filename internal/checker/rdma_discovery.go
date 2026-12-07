@@ -457,10 +457,6 @@ func discoverTargetRDMAInterfaces(ctx context.Context, opts DiscoverOptions, tar
 	return parseShowGIDs(output), nil
 }
 
-func runNetworkDiscoveryCommand(opts DiscoverOptions, target Target, command string) (string, error) {
-	return runNetworkDiscoveryCommandContext(context.Background(), opts, target, command)
-}
-
 func runNetworkDiscoveryCommandContext(ctx context.Context, opts DiscoverOptions, target Target, command string) (string, error) {
 	if opts.CommandRunner != nil {
 		return opts.CommandRunner(opts.Bundle.Check, target, command)
@@ -1007,6 +1003,24 @@ func inventoryRDMAField(key string) (int, string, bool) {
 	return slot, field, field != "" && field != key
 }
 
+// sweepInventoryTemps removes temporary inventories left behind by an
+// interrupted write-back. Entries owned by a live process are kept.
+func sweepInventoryTemps(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), ".envinit-inventory-") {
+			continue
+		}
+		if stagingOwnerAlive(entry.Name(), ".envinit-inventory-") {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, entry.Name()))
+	}
+}
+
 func isSupportedInventoryRDMAField(field string) bool {
 	switch field {
 	case "name", "ip", "prefix", "gateway", "mac", "table", "route_cidr", "rail_id", "rail":
@@ -1021,7 +1035,10 @@ func atomicWriteInventory(path string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("stat inventory before write-back: %w", err)
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".envinit-inventory-*")
+	// The temporary inventory has to sit next to the file it replaces so the
+	// rename stays atomic; leftovers from a killed write-back are swept first.
+	sweepInventoryTemps(filepath.Dir(path))
+	temp, err := os.CreateTemp(filepath.Dir(path), fmt.Sprintf(".envinit-inventory-%d-", os.Getpid()))
 	if err != nil {
 		return fmt.Errorf("create temporary inventory: %w", err)
 	}

@@ -101,11 +101,21 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 		}()
 	}
 
-	localTemp, err := os.MkdirTemp("", "envinit-xccl-")
+	// The staging directory holds the temporary private key, so it lives in a
+	// dedicated private location instead of the shared system temp directory,
+	// and leftovers from a killed run are swept before a new one is created.
+	stagingRoot := xcclStagingRoot()
+	sweepXCCLStaging(stagingRoot)
+	localTemp, err := os.MkdirTemp(stagingRoot, fmt.Sprintf("xccl-%d-", os.Getpid()))
 	if err != nil {
 		return fmt.Errorf("create local XCCL staging directory: %w", err)
 	}
 	defer os.RemoveAll(localTemp)
+	// The staging directory holds the temporary private key: keep it private
+	// regardless of the inherited umask.
+	if err := os.Chmod(localTemp, 0o700); err != nil {
+		return fmt.Errorf("secure local XCCL staging directory: %w", err)
+	}
 	privateKey := ""
 	publicKey := ""
 	if multiHost {
@@ -170,8 +180,14 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 			return fmt.Errorf("install temporary XCCL runtime on %s: %w", plan.Target.Name, err)
 		}
 		if multiHost {
-			if _, err := runCheckCommand(opts, plan.Target, xcclAuthorizeKeyCommand(workDir, marker)); err != nil {
+			output, err := runCheckCommand(opts, plan.Target, xcclAuthorizeKeyCommand(cfg.WorkRoot, workDir, marker))
+			if err != nil {
 				return fmt.Errorf("authorize temporary XCCL SSH key on %s: %w", plan.Target.Name, err)
+			}
+			for _, line := range strings.Split(output, "\n") {
+				if strings.Contains(line, xcclMarkerPrefix+"sweep") {
+					fmt.Fprintf(opts.Output, "INFO xccl temporary authorization on %s: %s\n", plan.Target.Name, strings.TrimSpace(line))
+				}
 			}
 		}
 	}
@@ -203,7 +219,7 @@ func runXCCLCheck(opts Options, targets []Target, groupsByTarget resolvedRDMAGro
 	}
 
 	mpirunArgs := xcclMPIRunArgs(cfg, workDir, totalRanks, multiHost)
-	mpirunCommand := xcclTrackedMPIRunCommand(workDir, mpirunArgs)
+	mpirunCommand := xcclTrackedMPIRunCommand(workDir, marker, multiHost, xcclPlanAddresses(plans), mpirunArgs)
 	fmt.Fprintf(opts.Output, "INFO xccl mpirun coordinator=%s ranks=%d: %s\n", coordinator.Name, totalRanks, mpirunCommand)
 	var liveWriter *lineCallbackWriter
 	logWriter := &lineCallbackWriter{callback: func(line string) {
@@ -520,7 +536,7 @@ func resolveXCCLTargetPlans(opts Options, targets []Target, groupsByTarget resol
 		if err != nil {
 			return nil, fmt.Errorf("discover XCCL topology for %s: %w", target.Name, err)
 		}
-		plan, err := xcclPlanFromTopology(opts.Bundle, target, groupsByTarget[target.Name], topology)
+		plan, err := xcclPlanFromTopology(opts.Bundle, target, groupsByTarget[targetKey(target)], topology)
 		if err != nil {
 			return nil, err
 		}
@@ -1060,17 +1076,71 @@ func xcclInstallRuntimeCommand(cfg spec.CheckXCCLConfig, workDir string, withSSH
 	return strings.Join(commands, "; ")
 }
 
-func xcclAuthorizeKeyCommand(workDir, marker string) string {
+// xcclMarkerPrefix identifies every line this tool ever appends to an
+// authorized_keys file. Anything carrying it is ours and may be swept.
+const xcclMarkerPrefix = "envinit-xccl-"
+
+// xcclAuditLogName is appended next to authorized_keys so the operator keeps a
+// record of which temporary keys were added and removed, even after workDir is
+// deleted. Writes are best effort and never fail the run.
+const xcclAuditLogName = ".envinit-xccl-audit.log"
+
+func xcclAuditFunction() string {
+	return `audit() { printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" "$1" "$2" "$(hostname 2>/dev/null || echo unknown)" >> "$HOME/.ssh/` + xcclAuditLogName + `" 2>/dev/null || true; }`
+}
+
+// xcclFilterMarkerCommand removes only the lines carrying this run's marker.
+func xcclFilterMarkerCommand(marker string) string {
+	return fmt.Sprintf("authorized=\"$HOME/.ssh/authorized_keys\"; if [ -f \"$authorized\" ]; then tmp=\"$authorized.%s.tmp\"; awk -v marker=%s 'index($0, marker) == 0' \"$authorized\" > \"$tmp\"; chmod 600 \"$tmp\"; mv \"$tmp\" \"$authorized\"; fi", marker, shellQuote(marker))
+}
+
+// xcclSweepStaleAuthorizationCommand removes leftover temporary authorizations
+// from runs that died before they could clean up. A marker is only removed when
+// its run directory is gone, so a concurrent run keeps its key.
+func xcclSweepStaleAuthorizationCommand(workRoot string) string {
+	template := `authorized="$HOME/.ssh/authorized_keys"
+if [ -f "$authorized" ]; then
+  sweep_tmp="$authorized.envinit-sweep.$$"
+  : > "$sweep_tmp"
+  while IFS= read -r sweep_line || [ -n "$sweep_line" ]; do
+    case "$sweep_line" in
+      *` + xcclMarkerPrefix + `*)
+        sweep_id=$(printf '%%s' "$sweep_line" | sed -n 's/.*` + xcclMarkerPrefix + `\([0-9a-f][0-9a-f]*\).*/\1/p')
+        if [ -z "$sweep_id" ]; then
+          printf '%%s\n' "$sweep_line" >> "$sweep_tmp"
+          audit sweep-kept-unparsed "` + xcclMarkerPrefix + `unparsed"
+        elif [ -e %s/"$sweep_id" ]; then
+          printf '%%s\n' "$sweep_line" >> "$sweep_tmp"
+        else
+          printf '` + xcclMarkerPrefix + `sweep removed marker ` + xcclMarkerPrefix + `%%s\n' "$sweep_id"
+          audit sweep-removed "` + xcclMarkerPrefix + `$sweep_id"
+        fi
+        ;;
+      *) printf '%%s\n' "$sweep_line" >> "$sweep_tmp" ;;
+    esac
+  done < "$authorized"
+  chmod 600 "$sweep_tmp"
+  mv "$sweep_tmp" "$authorized"
+fi`
+	return fmt.Sprintf(template, shellQuote(filepath.Clean(workRoot)))
+}
+
+// xcclAuthorizeKeyCommand sweeps leftovers from earlier crashed runs, then adds
+// this run's key. Every change is recorded in the audit log.
+func xcclAuthorizeKeyCommand(workRoot, workDir, marker string) string {
 	publicKey := filepath.Join(workDir, "ssh", "id_ed25519.pub")
 	return strings.Join([]string{
 		"set -eu",
 		"umask 077",
+		xcclAuditFunction(),
+		xcclSweepStaleAuthorizationCommand(workRoot),
 		fmt.Sprintf("if [ ! -d \"$HOME/.ssh\" ]; then mkdir -p \"$HOME/.ssh\"; touch %s; fi", shellQuote(filepath.Join(workDir, "ssh-dir-created"))),
 		fmt.Sprintf("if [ ! -e \"$HOME/.ssh/authorized_keys\" ]; then touch \"$HOME/.ssh/authorized_keys\"; touch %s; fi", shellQuote(filepath.Join(workDir, "authorized-keys-created"))),
 		"chmod 700 \"$HOME/.ssh\"",
 		"chmod 600 \"$HOME/.ssh/authorized_keys\"",
 		fmt.Sprintf("grep -F %s %s >/dev/null", shellQuote(marker), shellQuote(publicKey)),
 		fmt.Sprintf("grep -F %s \"$HOME/.ssh/authorized_keys\" >/dev/null || cat %s >> \"$HOME/.ssh/authorized_keys\"", shellQuote(marker), shellQuote(publicKey)),
+		fmt.Sprintf("audit authorize %s", shellQuote(marker)),
 	}, "; ")
 }
 
@@ -1291,6 +1361,15 @@ func xcclCoordinatorPermissionsCommand(workDir string) string {
 	return fmt.Sprintf("chmod 700 %s %s; chmod 600 %s %s", shellQuote(workDir), shellQuote(filepath.Join(workDir, "ssh-wrapper")), shellQuote(filepath.Join(workDir, "ssh", "id_ed25519")), shellQuote(filepath.Join(workDir, "hosts")))
 }
 
+// xcclPlanAddresses lists the control address of every participating target.
+func xcclPlanAddresses(plans []xcclTargetPlan) []string {
+	addresses := make([]string, 0, len(plans))
+	for _, plan := range plans {
+		addresses = append(addresses, targetControlAddress(plan.Target))
+	}
+	return addresses
+}
+
 func xcclTemporarySSHProbeCommand(plans []xcclTargetPlan, workDir string) string {
 	addresses := make([]string, 0, len(plans))
 	for _, plan := range plans {
@@ -1395,8 +1474,9 @@ func xcclCleanupCommand(workDir, marker string, removeSSHAuthorization bool) str
 	commands := []string{}
 	if removeSSHAuthorization {
 		commands = append(commands,
-			"authorized=\"$HOME/.ssh/authorized_keys\"",
-			fmt.Sprintf("if [ -f \"$authorized\" ]; then tmp=\"$authorized.%s.tmp\"; awk -v marker=%s 'index($0, marker) == 0' \"$authorized\" > \"$tmp\"; chmod 600 \"$tmp\"; mv \"$tmp\" \"$authorized\"; fi", marker, shellQuote(marker)),
+			xcclAuditFunction(),
+			xcclFilterMarkerCommand(marker),
+			fmt.Sprintf("audit revoke %s", shellQuote(marker)),
 			fmt.Sprintf("if [ -f %s ] && [ ! -s \"$authorized\" ]; then rm -f \"$authorized\"; fi", shellQuote(filepath.Join(workDir, "authorized-keys-created"))),
 			fmt.Sprintf("if [ -f %s ]; then rmdir \"$HOME/.ssh\" 2>/dev/null || true; fi", shellQuote(filepath.Join(workDir, "ssh-dir-created"))),
 		)
@@ -1409,9 +1489,43 @@ func xcclCleanupCommand(workDir, marker string, removeSSHAuthorization bool) str
 	return strings.Join(commands, "; ")
 }
 
-func xcclTrackedMPIRunCommand(workDir string, args []string) string {
+// xcclTrackedMPIRunCommand records the shell pid so cleanup can find the run,
+// and for multi-host runs revokes the temporary authorization from the remote
+// shell itself. The local process may die without ever running its own cleanup
+// (a killed terminal, a dropped connection); the remote trap still revokes the
+// key on every target through the temporary SSH wrapper.
+func xcclTrackedMPIRunCommand(workDir, marker string, multiHost bool, addresses []string, args []string) string {
 	pidPath := filepath.Join(workDir, "mpirun.pid")
-	return fmt.Sprintf("printf '%%s\\n' \"$$\" > %s; exec %s", shellQuote(pidPath), shellJoin(args))
+	if !multiHost {
+		return fmt.Sprintf("printf '%%s\\n' \"$$\" > %s; exec %s", shellQuote(pidPath), shellJoin(args))
+	}
+	quoted := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		quoted = append(quoted, shellQuote(address))
+	}
+	remoteRevoke := xcclFilterMarkerCommand(marker) + "; " + xcclAuditFunction() + "; audit revoke " + shellQuote(marker)
+	script := `printf '%s\n' "$$" > ` + shellQuote(pidPath) + `
+xccl_done=0
+xccl_child=""
+xccl_revoke() {
+  if [ "$xccl_done" = 1 ]; then return 0; fi
+  xccl_done=1
+  if [ -n "$xccl_child" ]; then kill "$xccl_child" >/dev/null 2>&1 || true; wait "$xccl_child" 2>/dev/null || true; fi
+  for xccl_host in ` + strings.Join(quoted, " ") + `; do
+    ` + shellQuote(filepath.Join(workDir, "ssh-wrapper")) + ` "$xccl_host" ` + shellQuote(remoteRevoke) + ` >/dev/null 2>&1 || true
+  done
+  ` + xcclFilterMarkerCommand(marker) + `
+  ` + xcclAuditFunction() + `
+  audit revoke ` + shellQuote(marker) + `
+}
+trap xccl_revoke EXIT
+trap 'xccl_revoke; exit 143' HUP INT TERM
+` + shellJoin(args) + ` &
+xccl_child=$!
+wait "$xccl_child"
+xccl_status=$?
+exit "$xccl_status"`
+	return script
 }
 
 func generateXCCLSSHKey(localTemp, marker string) (string, string, error) {
@@ -1419,6 +1533,9 @@ func generateXCCLSSHKey(localTemp, marker string) (string, string, error) {
 	cmd := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", marker, "-f", privateKey)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return "", "", fmt.Errorf("generate temporary XCCL SSH key: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	if err := os.Chmod(privateKey, 0o600); err != nil {
+		return "", "", fmt.Errorf("secure temporary XCCL SSH key: %w", err)
 	}
 	return privateKey, privateKey + ".pub", nil
 }

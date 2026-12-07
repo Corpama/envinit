@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +20,31 @@ const probeCommandTimeout = 30 * time.Second
 
 func (a *App) targetPath(systemPath string) string {
 	return resolveTargetPath(a.Root, systemPath)
+}
+
+// resolvePath applies the alternate-root rule to any path the bundle names, so
+// sources and targets follow the same rule: an absolute path belongs to the
+// machine being configured and is remapped exactly like the files envinit
+// writes, while a relative path stays relative to the working directory, which
+// is how driver packages are documented.
+func (a *App) resolvePath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" || !filepath.IsAbs(path) {
+		return path
+	}
+	return a.targetPath(path)
+}
+
+// resolvePaths applies resolvePath to every entry of a list.
+func (a *App) resolvePaths(paths []string) []string {
+	if len(paths) == 0 {
+		return paths
+	}
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		out = append(out, a.resolvePath(path))
+	}
+	return out
 }
 
 // aptNonInteractiveEnv prevents apt/dpkg from opening interactive config
@@ -44,13 +67,25 @@ func (a *App) logf(format string, args ...any) {
 }
 
 // commandContext derives a context bounded by timeout. A zero timeout means no
-// deadline (used by long vendor stages and the post stage). The returned cancel
-// must always be called.
+// deadline (used by long vendor stages and the post stage). When the apply run
+// registered an interrupt context, a signal cancels running commands as well.
+// The returned cancel must always be called.
 func commandContext(timeout time.Duration) (context.Context, context.CancelFunc) {
-	if timeout <= 0 {
-		return context.WithCancel(context.Background())
+	return commandContextFrom(context.Background(), timeout)
+}
+
+func commandContextFrom(base context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if base == nil {
+		base = context.Background()
 	}
-	return context.WithTimeout(context.Background(), timeout)
+	if timeout <= 0 {
+		return context.WithCancel(base)
+	}
+	return context.WithTimeout(base, timeout)
+}
+
+func (a *App) commandContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return commandContextFrom(a.interruptCtx, timeout)
 }
 
 // startProcessGroup runs cmd in its own process group and wires cancellation to
@@ -94,7 +129,7 @@ func (a *App) runCmdTimeout(timeout time.Duration, dir string, env map[string]st
 	if a.DryRun {
 		return nil
 	}
-	ctx, cancel := commandContext(timeout)
+	ctx, cancel := a.commandContext(timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	prepareProcessGroup(cmd)
@@ -113,6 +148,9 @@ func (a *App) runCmdTimeout(timeout time.Duration, dir string, env map[string]st
 	return nil
 }
 
+// runCmdAllowFailure runs a command whose failure the caller may tolerate, but
+// it still returns the error: a caller that checks the result must abort, and a
+// caller that treats the command as best effort has to ignore it explicitly.
 func (a *App) runCmdAllowFailure(dir string, env map[string]string, name string, args ...string) error {
 	rendered := strings.TrimSpace(strings.Join(append([]string{name}, args...), " "))
 	if dir != "" {
@@ -123,7 +161,7 @@ func (a *App) runCmdAllowFailure(dir string, env map[string]string, name string,
 	if a.DryRun {
 		return nil
 	}
-	ctx, cancel := commandContext(a.currentStageTimeout)
+	ctx, cancel := a.commandContext(a.currentStageTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	prepareProcessGroup(cmd)
@@ -137,7 +175,9 @@ func (a *App) runCmdAllowFailure(dir string, env map[string]string, name string,
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
 	if err := cmd.Run(); err != nil {
-		a.logf("non-fatal command failed: %s (%v)", rendered, err)
+		failure := timeoutError(rendered, a.currentStageTimeout, ctx, err)
+		a.logf("command failed: %s (%v)", rendered, failure)
+		return failure
 	}
 	return nil
 }
@@ -151,7 +191,7 @@ func (a *App) captureCmd(dir string, env map[string]string, name string, args ..
 	if a.DryRun {
 		return "", nil
 	}
-	ctx, cancel := commandContext(probeCommandTimeout)
+	ctx, cancel := a.commandContext(probeCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	prepareProcessGroup(cmd)
@@ -170,17 +210,6 @@ func (a *App) captureCmd(dir string, env map[string]string, name string, args ..
 		return "", fmt.Errorf("run %s: %w\n%s", rendered, err, string(output))
 	}
 	return string(output), nil
-}
-
-func (a *App) expandPackages(packages []string) ([]string, error) {
-	if len(packages) == 0 {
-		return nil, nil
-	}
-	unameR, err := a.unameR()
-	if err != nil {
-		return nil, err
-	}
-	return expandPackagesWithUname(packages, unameR)
 }
 
 func kernelHeadersDir(unameR string) string {
@@ -264,77 +293,10 @@ func (a *App) unameR() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func (a *App) latestGenericKernel() (string, error) {
-	pattern := a.targetPath("/boot/vmlinuz-*-generic")
-	matches, err := filepath.Glob(pattern)
-	if err != nil {
-		return "", fmt.Errorf("glob generic kernels: %w", err)
-	}
-	if len(matches) == 0 {
-		return "", fmt.Errorf("no generic kernels found under %s", pattern)
-	}
-	sort.Slice(matches, func(i, j int) bool {
-		return compareKernelVersions(kernelVersionFromPath(matches[i]), kernelVersionFromPath(matches[j])) < 0
-	})
-	return kernelVersionFromPath(matches[len(matches)-1]), nil
-}
-
 func (a *App) extractArchive(archive string, destination string) error {
 	args := []string{"-xf", archive, "-C", destination}
 	if strings.HasSuffix(archive, ".tar.gz") || strings.HasSuffix(archive, ".tgz") {
 		args = []string{"-xzf", archive, "-C", destination}
 	}
 	return a.runCmd("", nil, "tar", args...)
-}
-
-func kernelVersionFromPath(path string) string {
-	base := filepath.Base(path)
-	return strings.TrimPrefix(base, "vmlinuz-")
-}
-
-func compareKernelVersions(left string, right string) int {
-	leftTokens := kernelVersionTokens(left)
-	rightTokens := kernelVersionTokens(right)
-	for i := 0; i < len(leftTokens) && i < len(rightTokens); i++ {
-		if leftTokens[i] == rightTokens[i] {
-			continue
-		}
-		leftNum, leftErr := strconv.Atoi(leftTokens[i])
-		rightNum, rightErr := strconv.Atoi(rightTokens[i])
-		switch {
-		case leftErr == nil && rightErr == nil:
-			if leftNum < rightNum {
-				return -1
-			}
-			return 1
-		default:
-			if leftTokens[i] < rightTokens[i] {
-				return -1
-			}
-			return 1
-		}
-	}
-	switch {
-	case len(leftTokens) < len(rightTokens):
-		return -1
-	case len(leftTokens) > len(rightTokens):
-		return 1
-	default:
-		return 0
-	}
-}
-
-func kernelVersionTokens(version string) []string {
-	fields := strings.FieldsFunc(version, func(r rune) bool {
-		return r == '.' || r == '-' || r == '_'
-	})
-	out := make([]string, 0, len(fields))
-	for _, field := range fields {
-		field = strings.TrimSpace(field)
-		if field == "" {
-			continue
-		}
-		out = append(out, field)
-	}
-	return out
 }

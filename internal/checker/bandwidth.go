@@ -1,7 +1,6 @@
 package checker
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -34,7 +33,7 @@ func runParallel(opts Options, groupsByTarget resolvedRDMAGroups, server Target,
 				clientArgs := ibWriteBWArgsForMode(opts.Bundle.Check.Bandwidth, stream.ClientGroup, stream.ClientOffset, bandwidthAddressForMode(opts, server, stream), stream.Port, opts.currentBandwidthMode())
 				fmt.Fprintf(opts.Output, "dry-run server %s: %s\n", server.Name, shellJoin(serverArgs))
 				fmt.Fprintf(opts.Output, "dry-run client %s: %s\n", client.Name, shellJoin(clientArgs))
-				results = append(results, resultFromOutput(dryRunConfig, server, client, stream, ""))
+				results = append(results, resultFromOutput(dryRunConfig, server, client, stream, "", true))
 			}
 		}
 		return results, nil
@@ -53,11 +52,63 @@ func runParallel(opts Options, groupsByTarget resolvedRDMAGroups, server Target,
 	return results, errs
 }
 
+// bandwidthPairs enumerates every ordered (server, client) pair in a stable
+// order. Port allocation, the live table and the runner all use this order so
+// they always agree on which port belongs to which stream.
+func bandwidthPairs(targets []Target) [][2]Target {
+	pairs := make([][2]Target, 0, len(targets)*(len(targets)-1))
+	for i := 0; i < len(targets); i++ {
+		for j := i + 1; j < len(targets); j++ {
+			pairs = append(pairs, [2]Target{targets[i], targets[j]}, [2]Target{targets[j], targets[i]})
+		}
+	}
+	return pairs
+}
+
+// bandwidthStreamCount reports how many ports one pair consumes.
+func bandwidthStreamCount(cfg spec.CheckBandwidthConfig, serverGroups, clientGroups []spec.CheckRDMAGroup) int {
+	return len(bandwidthStreamsForGroupsAtPort(cfg, serverGroups, clientGroups, 0))
+}
+
+// bandwidthPairPortOffset sums the streams of every earlier pair. Each test
+// group therefore gets its own port block instead of restarting at the base
+// port, so a server left behind by an interrupted run can never block a later
+// group.
+func bandwidthPairPortOffset(cfg spec.CheckBandwidthConfig, targets []Target, groups resolvedRDMAGroups, pairIndex int) int {
+	pairs := bandwidthPairs(targets)
+	offset := 0
+	for index := 0; index < pairIndex && index < len(pairs); index++ {
+		pair := pairs[index]
+		offset += bandwidthStreamCount(cfg, groups[targetKey(pair[0])], groups[targetKey(pair[1])])
+	}
+	return offset
+}
+
+// bandwidthPortRange returns the inclusive port block this run may use.
+func bandwidthPortRange(cfg spec.CheckBandwidthConfig, targets []Target, groups resolvedRDMAGroups) (int, int) {
+	base := bandwidthBasePort(cfg)
+	total := 0
+	for _, pair := range bandwidthPairs(targets) {
+		total += bandwidthStreamCount(cfg, groups[targetKey(pair[0])], groups[targetKey(pair[1])])
+	}
+	if total <= 0 {
+		return base, base
+	}
+	return base, base + total - 1
+}
+
+// bandwidthPairOptions returns options carrying the port offset of one pair.
+func bandwidthPairOptions(opts Options, targets []Target, groups resolvedRDMAGroups, pairIndex int) Options {
+	pairOpts := opts
+	pairOpts.bandwidthPortOffset = bandwidthPairPortOffset(opts.Bundle.Check.Bandwidth, targets, groups, pairIndex)
+	return pairOpts
+}
+
 func resolveStreamGroups(groupsByTarget resolvedRDMAGroups, server Target, client Target, stream checkStream) checkStream {
-	if groups := groupsByTarget[server.Name]; stream.ServerRDMAIndex >= 0 && stream.ServerRDMAIndex < len(groups) {
+	if groups := groupsByTarget[targetKey(server)]; stream.ServerRDMAIndex >= 0 && stream.ServerRDMAIndex < len(groups) {
 		stream.ServerGroup = groups[stream.ServerRDMAIndex]
 	}
-	if groups := groupsByTarget[client.Name]; stream.ClientRDMAIndex >= 0 && stream.ClientRDMAIndex < len(groups) {
+	if groups := groupsByTarget[targetKey(client)]; stream.ClientRDMAIndex >= 0 && stream.ClientRDMAIndex < len(groups) {
 		stream.ClientGroup = groups[stream.ClientRDMAIndex]
 	}
 	return stream
@@ -81,12 +132,10 @@ func runParallelBatch(opts Options, server Target, client Target, streams []chec
 		serverCmd := bandwidthServerStartCommand(serverArgs, logPath)
 		pid, err := runCheckCommand(itemOpts, server, serverCmd)
 		if err != nil {
-			serverOutput, cleanupErr := collectBandwidthServerOutput(itemOpts, server, "", logPath)
+			serverOutput, cleanupErr := collectBandwidthServerOutputDetached(itemOpts, server, "", logPath, stream.Port)
 			streamErr := fmt.Errorf("start server on %s %s: %w", server.Name, streamLabel(stream), err)
 			serverError := streamErr.Error()
-			if cleanupErr != nil {
-				serverError += "; cleanup: " + cleanupErr.Error()
-			}
+			warnBandwidthLogCollection(itemOpts, server, stream, cleanupErr)
 			result := failedBandwidthResult(opts.Bundle.Check.Bandwidth, server, client, stream, "", serverOutput, "", serverError)
 			results = append(results, result)
 			errs = append(errs, streamErr)
@@ -106,7 +155,7 @@ func runParallelBatch(opts Options, server Target, client Target, streams []chec
 	opts.bandwidthLive.MarkRunning(server, client, runningStreams)
 	if err := waitContext(checkContext(opts), 800*time.Millisecond); err != nil {
 		for _, process := range processes {
-			serverOutput, _ := collectBandwidthServerOutput(process.opts, server, process.pid, process.log)
+			serverOutput, _ := collectBandwidthServerOutputDetached(process.opts, server, process.pid, process.log, process.stream.Port)
 			result := failedBandwidthResult(opts.Bundle.Check.Bandwidth, server, client, process.stream, "", serverOutput, err.Error(), "")
 			results = append(results, result)
 			opts.bandwidthLive.CompleteWithError(result, checkCancellationError(opts))
@@ -130,22 +179,19 @@ func runParallelBatch(opts Options, server Target, client Target, streams []chec
 			defer wg.Done()
 			defer process.finish()
 			clientArgs := ibWriteBWArgsForMode(opts.Bundle.Check.Bandwidth, process.stream.ClientGroup, process.stream.ClientOffset, bandwidthAddressForMode(opts, server, process.stream), process.stream.Port, opts.currentBandwidthMode())
-			clientOutput, clientErr := runCheckCommand(process.opts, client, shellJoin(clientArgs))
-			serverOutput, serverErr := collectBandwidthServerOutput(process.opts, server, process.pid, process.log)
-			result := resultFromOutput(opts.Bundle.Check.Bandwidth, server, client, process.stream, clientOutput)
+			clientOutput, clientErr := runCheckCommandWithTimeout(process.opts, client, shellJoin(clientArgs), bandwidthClientTimeout(opts.Bundle.Check.Bandwidth))
+			serverOutput, serverErr := collectBandwidthServerOutput(process.opts, server, process.pid, process.log, process.stream.Port)
+			result := resultFromOutput(opts.Bundle.Check.Bandwidth, server, client, process.stream, clientOutput, false)
 			result.ServerOutput = serverOutput
 			var runErr error
 			if clientErr != nil {
 				result.ClientError = clientErr.Error()
 				runErr = fmt.Errorf("run client on %s against %s %s: %w", client.Name, server.Name, streamLabel(process.stream), clientErr)
-			}
-			if serverErr != nil {
-				result.ServerError = serverErr.Error()
-				runErr = errors.Join(runErr, fmt.Errorf("collect server output on %s %s: %w", server.Name, streamLabel(process.stream), serverErr))
-			}
-			if runErr != nil {
 				result.Passed = false
 			}
+			// Log collection is diagnostics: a failure here must not turn a
+			// measured stream into a failed one.
+			warnBandwidthLogCollection(process.opts, server, process.stream, serverErr)
 			ch <- streamResult{index: index, result: result, err: runErr}
 		}()
 	}
@@ -181,56 +227,149 @@ func runStream(opts Options, server Target, client Target, stream checkStream) (
 		dryRunConfig := opts.Bundle.Check.Bandwidth
 		dryRunConfig.MinGBitsAuto = false
 		dryRunConfig.MinGBits = 0
-		return resultFromOutput(dryRunConfig, server, client, stream, ""), nil
+		return resultFromOutput(dryRunConfig, server, client, stream, "", true), nil
 	}
 
 	logPath := fmt.Sprintf("/tmp/envinit-check-%s-%d-%d.log", sanitizeName(stream.ServerGroup.IBDevice), stream.Port, time.Now().UnixNano())
 	serverCmd := bandwidthServerStartCommand(serverArgs, logPath)
 	pid, err := runCheckCommand(opts, server, serverCmd)
 	if err != nil {
-		serverOutput, cleanupErr := collectBandwidthServerOutput(opts, server, "", logPath)
+		serverOutput, cleanupErr := collectBandwidthServerOutputDetached(opts, server, "", logPath, stream.Port)
 		streamErr := fmt.Errorf("start server on %s: %w", server.Name, err)
 		serverError := streamErr.Error()
-		if cleanupErr != nil {
-			serverError += "; cleanup: " + cleanupErr.Error()
-		}
+		warnBandwidthLogCollection(opts, server, stream, cleanupErr)
 		return failedBandwidthResult(opts.Bundle.Check.Bandwidth, server, client, stream, "", serverOutput, "", serverError), streamErr
 	}
 	pid = strings.TrimSpace(pid)
 	if err := waitContext(checkContext(opts), 800*time.Millisecond); err != nil {
-		serverOutput, serverErr := collectBandwidthServerOutput(opts, server, pid, logPath)
+		serverOutput, serverErr := collectBandwidthServerOutputDetached(opts, server, pid, logPath, stream.Port)
 		cancelErr := checkCancellationError(opts)
-		serverError := ""
-		if serverErr != nil {
-			serverError = serverErr.Error()
-		}
-		return failedBandwidthResult(opts.Bundle.Check.Bandwidth, server, client, stream, "", serverOutput, cancelErr.Error(), serverError), cancelErr
+		warnBandwidthLogCollection(opts, server, stream, serverErr)
+		return failedBandwidthResult(opts.Bundle.Check.Bandwidth, server, client, stream, "", serverOutput, cancelErr.Error(), ""), cancelErr
 	}
 
-	clientOutput, clientErr := runCheckCommand(opts, client, shellJoin(clientArgs))
-	serverOutput, serverErr := collectBandwidthServerOutput(opts, server, pid, logPath)
-	result := resultFromOutput(opts.Bundle.Check.Bandwidth, server, client, stream, clientOutput)
+	clientOutput, clientErr := runCheckCommandWithTimeout(opts, client, shellJoin(clientArgs), bandwidthClientTimeout(opts.Bundle.Check.Bandwidth))
+	serverOutput, serverErr := collectBandwidthServerOutput(opts, server, pid, logPath, stream.Port)
+	result := resultFromOutput(opts.Bundle.Check.Bandwidth, server, client, stream, clientOutput, false)
 	result.ServerOutput = serverOutput
 	var runErr error
 	if clientErr != nil {
 		result.ClientError = clientErr.Error()
 		runErr = fmt.Errorf("run client on %s against %s: %w", client.Name, server.Name, clientErr)
-	}
-	if serverErr != nil {
-		result.ServerError = serverErr.Error()
-		runErr = errors.Join(runErr, fmt.Errorf("collect server output on %s: %w", server.Name, serverErr))
-	}
-	if runErr != nil {
 		result.Passed = false
 	}
+	// Log collection is diagnostics: a failure here must not turn a measured
+	// stream into a failed one.
+	warnBandwidthLogCollection(opts, server, stream, serverErr)
 	return result, runErr
 }
 
-func collectBandwidthServerOutput(opts Options, server Target, pid, logPath string) (string, error) {
-	pidPath := logPath + ".pid"
-	command := fmt.Sprintf("sleep 0.1; p=%s; if [ -f %s ]; then p=$(cat %s 2>/dev/null || true); fi; case \"$p\" in ''|*[!0-9]*) ;; *) kill \"$p\" >/dev/null 2>&1 || true ;; esac; sleep 0.05; if [ -f %s ]; then cat %s; fi; rm -f %s %s",
-		shellQuote(strings.TrimSpace(pid)), shellQuote(pidPath), shellQuote(pidPath), shellQuote(logPath), shellQuote(logPath), shellQuote(logPath), shellQuote(pidPath))
-	return runCommand(opts.Bundle.Check, server, command)
+// warnBandwidthLogCollection reports a log-collection problem without touching
+// the measurement verdict.
+func warnBandwidthLogCollection(opts Options, server Target, stream checkStream, err error) {
+	if err == nil {
+		return
+	}
+	message := fmt.Sprintf("bandwidth server log collection on %s %s: %v", server.Name, streamLabel(stream), err)
+	opts.warnf("%s", message)
+	fmt.Fprintf(opts.Output, "WARN %s\n", message)
+}
+
+// bandwidthClientTimeout bounds one ib_write_bw client run: the configured
+// duration plus generous overhead, never below the generic command deadline.
+func bandwidthClientTimeout(cfg spec.CheckBandwidthConfig) time.Duration {
+	timeout := defaultRemoteCommandTimeout
+	if cfg.RunByDuration && cfg.Duration > 0 {
+		if candidate := time.Duration(cfg.Duration)*time.Second + 5*time.Minute; candidate > timeout {
+			timeout = candidate
+		}
+	}
+	return timeout
+}
+
+// validServerPID keeps only a single pure decimal process id. Anything else
+// (empty output, several ids, shell noise) is discarded so the remote kill can
+// never target an unrelated process; the command-line fallback below covers it.
+func validServerPID(pid string) string {
+	pid = strings.TrimSpace(pid)
+	if pid == "" || len(pid) > 10 {
+		return ""
+	}
+	for _, char := range pid {
+		if char < '0' || char > '9' {
+			return ""
+		}
+	}
+	value, err := strconv.Atoi(pid)
+	if err != nil || value <= 1 {
+		return ""
+	}
+	return pid
+}
+
+// bandwidthKillByPortCommand kills every ib_write_bw whose command line carries
+// this port, which also removes servers orphaned by an interrupted run.
+func bandwidthKillByPortCommand(port int) string {
+	return fmt.Sprintf(`for q in $(pgrep -x ib_write_bw 2>/dev/null || true); do cmd=$(tr '\0' ' ' < /proc/$q/cmdline 2>/dev/null || true); case "$cmd" in *" -p %d "*|*" -p %d") kill "$q" >/dev/null 2>&1 || true ;; esac; done`, port, port)
+}
+
+func bandwidthServerCollectCommand(pid, pidPath, logPath string, port int) string {
+	parts := []string{
+		"sleep 0.1",
+		fmt.Sprintf("p=%s", shellQuote(pid)),
+		fmt.Sprintf("if [ -f %s ]; then p=$(cat %s 2>/dev/null || true); fi", shellQuote(pidPath), shellQuote(pidPath)),
+		"case \"$p\" in ''|*[!0-9]*) ;; *) kill \"$p\" >/dev/null 2>&1 || true ;; esac",
+	}
+	if port > 0 {
+		parts = append(parts, bandwidthKillByPortCommand(port))
+	}
+	parts = append(parts,
+		"sleep 0.05",
+		fmt.Sprintf("if [ -f %s ]; then cat %s; fi", shellQuote(logPath), shellQuote(logPath)),
+		fmt.Sprintf("rm -f %s %s", shellQuote(logPath), shellQuote(pidPath)),
+	)
+	return strings.Join(parts, "; ")
+}
+
+// collectBandwidthServerOutput stops the server, reads its log and removes the
+// log/pid files. It runs on the check context so an operator can abort it, and
+// under its own short deadline so a wedged remote shell cannot stall the item.
+func collectBandwidthServerOutput(opts Options, server Target, pid, logPath string, port int) (string, error) {
+	command := bandwidthServerCollectCommand(validServerPID(pid), logPath+".pid", logPath, port)
+	return runCheckCommandWithTimeout(opts, server, command, shortCommandTimeout)
+}
+
+// collectBandwidthServerOutputDetached is the cleanup variant used after the
+// check was canceled: it still has to stop the server and read its log.
+func collectBandwidthServerOutputDetached(opts Options, server Target, pid, logPath string, port int) (string, error) {
+	command := bandwidthServerCollectCommand(validServerPID(pid), logPath+".pid", logPath, port)
+	return runCleanupCommand(opts, server, command, shortCommandTimeout)
+}
+
+// bandwidthOrphanSweepCommand kills every ib_write_bw still listening inside
+// this run's port block and prints what it removed.
+func bandwidthOrphanSweepCommand(minPort, maxPort int) string {
+	return fmt.Sprintf(`for q in $(pgrep -x ib_write_bw 2>/dev/null || true); do cmd=$(tr '\0' ' ' < /proc/$q/cmdline 2>/dev/null || true); port=$(printf '%%s' "$cmd" | sed -n 's/.* -p \([0-9][0-9]*\).*/\1/p'); [ -n "$port" ] || continue; if [ "$port" -ge %d ] && [ "$port" -le %d ]; then kill "$q" >/dev/null 2>&1 || true; printf 'killed orphan ib_write_bw pid=%%s cmd=%%s\n' "$q" "$cmd"; fi; done`, minPort, maxPort)
+}
+
+// sweepBandwidthOrphans is a best-effort cleanup of servers left behind by an
+// interrupted run. It never fails the check; problems are reported as warnings.
+func sweepBandwidthOrphans(opts Options, targets []Target, groups resolvedRDMAGroups, reason string) {
+	if opts.DryRun || len(targets) == 0 {
+		return
+	}
+	minPort, maxPort := bandwidthPortRange(opts.Bundle.Check.Bandwidth, targets, groups)
+	command := bandwidthOrphanSweepCommand(minPort, maxPort)
+	for _, target := range targets {
+		output, err := runCleanupCommand(opts, target, command, shortCommandTimeout)
+		if err != nil {
+			opts.warnf("bandwidth orphan sweep on %s (%s): %v", target.Name, reason, err)
+			continue
+		}
+		if text := strings.TrimSpace(output); text != "" {
+			fmt.Fprintf(opts.Output, "INFO bandwidth orphan sweep %s (%s, ports %d-%d):\n%s\n", target.Name, reason, minPort, maxPort, text)
+		}
+	}
 }
 
 func bandwidthServerStartCommand(serverArgs []string, logPath string) string {
@@ -250,8 +389,8 @@ func failedBandwidthResult(cfg spec.CheckBandwidthConfig, server, client Target,
 	return result
 }
 
-func resultFromOutput(cfg spec.CheckBandwidthConfig, server Target, client Target, stream checkStream, output string) Result {
-	gbits, ok := ParseBandwidthGBits(output)
+func resultFromOutput(cfg spec.CheckBandwidthConfig, server Target, client Target, stream checkStream, output string, dryRun bool) Result {
+	gbits, noDataReason, ok := parseBandwidthGBitsDetailed(output)
 	if !ok {
 		gbits = math.NaN()
 	}
@@ -282,6 +421,14 @@ func resultFromOutput(cfg spec.CheckBandwidthConfig, server Target, client Targe
 	result.ClientSpeedError = stream.ClientSpeed.Error
 	result.ServerSpeedError = stream.ServerSpeed.Error
 	applyBandwidthThreshold(cfg, &result, ok)
+	result.DryRun = dryRun
+	result.Measured = ok
+	if !ok && !dryRun {
+		// No measurement is a failure, not a pass: the threshold was never
+		// compared against anything.
+		result.NoDataReason = noDataReason
+		result.Passed = false
+	}
 	return result
 }
 
@@ -309,13 +456,12 @@ func applyBandwidthThreshold(cfg spec.CheckBandwidthConfig, result *Result, meas
 	}
 }
 
-func bandwidthStreams(cfg spec.CheckBandwidthConfig) []checkStream {
-	return bandwidthStreamsForGroups(cfg, cfg.RDMAGroups, cfg.RDMAGroups)
+func bandwidthStreamsForGroups(cfg spec.CheckBandwidthConfig, serverGroups, clientGroups []spec.CheckRDMAGroup) []checkStream {
+	return bandwidthStreamsForGroupsAtPort(cfg, serverGroups, clientGroups, bandwidthBasePort(cfg))
 }
 
-func bandwidthStreamsForGroups(cfg spec.CheckBandwidthConfig, serverGroups, clientGroups []spec.CheckRDMAGroup) []checkStream {
+func bandwidthStreamsForGroupsAtPort(cfg spec.CheckBandwidthConfig, serverGroups, clientGroups []spec.CheckRDMAGroup, port int) []checkStream {
 	streams := make([]checkStream, 0)
-	port := bandwidthBasePort(cfg)
 	mmapEnabled := strings.TrimSpace(cfg.MmapDevice) != ""
 	for clientGroupIndex, clientGroup := range clientGroups {
 		clientOffsets := []string{""}
@@ -419,7 +565,10 @@ func ibWriteBWArgsForMode(cfg spec.CheckBandwidthConfig, group spec.CheckRDMAGro
 		if duration <= 0 {
 			duration = 10
 		}
-		args = append(args, "-D", strconv.Itoa(duration), "-f", "2", "-N")
+		// No fixed margin (-f) argument: perftest requires duration to exceed
+		// twice the margin, so a hard-coded margin makes every short duration
+		// fail outright. Short durations are rejected during validation instead.
+		args = append(args, "-D", strconv.Itoa(duration), "-N")
 	} else {
 		args = append(args, "-n", strconv.Itoa(iterations))
 	}
@@ -461,25 +610,48 @@ func ibWriteBWArgsForMode(cfg spec.CheckBandwidthConfig, group spec.CheckRDMAGro
 	}
 	return args
 }
+
+// ParseBandwidthGBits reads the bandwidth row that directly follows the perftest
+// result header. It never picks "the last line that looks numeric", so trailing
+// banners or unrelated numbers cannot be mistaken for a measurement.
 func ParseBandwidthGBits(output string) (float64, bool) {
-	var bandwidth float64
-	ok := false
-	for _, line := range strings.Split(output, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.Contains(line, "---") {
+	value, _, ok := parseBandwidthGBitsDetailed(output)
+	return value, ok
+}
+
+// parseBandwidthGBitsDetailed also explains why no value could be read.
+func parseBandwidthGBitsDetailed(output string) (float64, string, bool) {
+	lines := strings.Split(output, "\n")
+	for idx, rawLine := range lines {
+		if !isBandwidthHeaderLine(rawLine) {
 			continue
 		}
-		values := numericFields(line)
-		if len(values) < 4 {
-			continue
+		for _, candidate := range lines[idx+1:] {
+			line := strings.TrimSpace(candidate)
+			if line == "" || strings.Contains(line, "---") {
+				continue
+			}
+			values := numericFields(line)
+			if len(values) < 4 {
+				return 0, "the row below the perftest result header is not a bandwidth row: " + line, false
+			}
+			// perftest bandwidth rows are:
+			// #bytes #iterations BW peak[Gb/sec] BW average[Gb/sec] ...
+			// Any trailing MsgRate column is not bandwidth.
+			bandwidth := values[3]
+			if math.IsNaN(bandwidth) || math.IsInf(bandwidth, 0) {
+				return 0, "the perftest bandwidth value is not a finite number", false
+			}
+			return bandwidth, "", true
 		}
-		// perftest bandwidth rows are:
-		// #bytes #iterations BW peak[Gb/sec] BW average[Gb/sec] ...
-		// Any trailing MsgRate column is not bandwidth.
-		bandwidth = values[3]
-		ok = true
+		return 0, "the perftest result header has no data row below it", false
 	}
-	return bandwidth, ok
+	return 0, "no perftest result header (#bytes/#iterations) was found in the output", false
+}
+
+func isBandwidthHeaderLine(line string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(line))
+	return strings.Contains(trimmed, "#bytes") && strings.Contains(trimmed, "#iterations")
 }
 
 func numericFields(line string) []float64 {
@@ -487,6 +659,9 @@ func numericFields(line string) []float64 {
 	for _, field := range strings.Fields(line) {
 		value, err := strconv.ParseFloat(strings.Trim(field, "[],"), 64)
 		if err != nil {
+			continue
+		}
+		if math.IsNaN(value) || math.IsInf(value, 0) {
 			continue
 		}
 		values = append(values, value)

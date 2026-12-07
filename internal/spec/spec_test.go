@@ -469,8 +469,8 @@ func TestNetworkControlDefaultsAreEnabled(t *testing.T) {
 	if !b.ConfigureManagementNetwork() {
 		t.Fatal("expected management network configuration to default on")
 	}
-	if !b.ApplyNetworkImmediately() {
-		t.Fatal("expected immediate network apply to default on")
+	if b.ApplyNetworkImmediately() {
+		t.Fatal("expected immediate network apply to default off")
 	}
 	disabled := false
 	b.Defaults.ConfigureManagementNetwork = &disabled

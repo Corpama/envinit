@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,7 +33,7 @@ func collectNICCounterSnapshots(opts Options, targets []Target, phase string) (m
 			fmt.Fprintf(opts.Output, "FAIL %s\n", message)
 			continue
 		}
-		snapshots[target.Name] = nicCounterSnapshot{Interfaces: parseNICCounterOutput(output)}
+		snapshots[targetKey(target)] = parseNICCounterOutput(output)
 	}
 	return snapshots, failures
 }
@@ -118,7 +119,7 @@ func resolveBandwidthGroups(opts Options, targets []Target) (resolvedRDMAGroups,
 				fmt.Fprintf(opts.Output, "INFO rdma group resolve: %s rdma%d iface=%s ib_device=%s\n", target.Name, idx+1, iface, device)
 			}
 		}
-		out[target.Name] = groups
+		out[targetKey(target)] = groups
 	}
 	return out, nil
 }
@@ -176,18 +177,27 @@ func parseResolvedIBDevices(output string) []string {
 	return devices
 }
 
+// nicCounterCommand collects every counter of every RDMA interface plus the FEC
+// statistics that only appear with --include-statistics. Nothing is filtered
+// here: classification happens against the whitelist during comparison.
 func nicCounterCommand(interfaces []string) string {
 	quoted := make([]string, 0, len(interfaces))
 	for _, name := range interfaces {
 		quoted = append(quoted, shellQuote(name))
 	}
-	pattern := "port_xmit_discards|port_rcv_errors|packet_seq_err|local_ack_timeout_err|out_of_sequence|port_xmit_wait|np_cnp_sent|rp_cnp_handled|rx_prio[0-9]+_buf_discard|rx_prio5_pause_duration|tx_prio5_pause_duration|roce_adp_retrans|timeout|drop|discard|crc|err|corrected|uncorrect|fec"
-	return fmt.Sprintf("for i in %s; do echo __envinit_iface=$i; ethtool -i \"$i\" 2>/dev/null | grep -E \"^(driver|bus-info):\" || true; ip -br link show \"$i\" 2>/dev/null || true; ethtool -S \"$i\" 2>/dev/null | grep -E %s || true; done", strings.Join(quoted, " "), shellQuote(pattern))
+	return fmt.Sprintf("for i in %s; do echo __envinit_iface=$i; d=$(ethtool -i \"$i\" 2>/dev/null | sed -n 's/^driver:[[:space:]]*//p'); echo \"__envinit_driver=$i:$d\"; ip -br link show \"$i\" 2>/dev/null || true; ethtool -S \"$i\" 2>/dev/null || true; echo __envinit_fec=$i; ethtool --include-statistics --show-fec \"$i\" 2>/dev/null || true; done", strings.Join(quoted, " "))
 }
 
-func parseNICCounterOutput(output string) map[string]map[string]int64 {
-	counters := map[string]map[string]int64{}
+var fecStatPattern = regexp.MustCompile(`(?i)\b(corrected_blocks|uncorrectable_blocks|corrected_bits)\s*:\s*([0-9]+)`)
+
+func parseNICCounterOutput(output string) nicCounterSnapshot {
+	snapshot := nicCounterSnapshot{
+		Interfaces: map[string]map[string]int64{},
+		FEC:        map[string]map[string]int64{},
+		Drivers:    map[string]string{},
+	}
 	currentInterface := ""
+	inFEC := false
 	for _, rawLine := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -195,21 +205,48 @@ func parseNICCounterOutput(output string) map[string]map[string]int64 {
 		}
 		if strings.HasPrefix(line, "__envinit_iface=") {
 			currentInterface = strings.TrimSpace(strings.TrimPrefix(line, "__envinit_iface="))
-			if currentInterface != "" && counters[currentInterface] == nil {
-				counters[currentInterface] = map[string]int64{}
+			inFEC = false
+			if currentInterface != "" && snapshot.Interfaces[currentInterface] == nil {
+				snapshot.Interfaces[currentInterface] = map[string]int64{}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "__envinit_fec=") {
+			currentInterface = strings.TrimSpace(strings.TrimPrefix(line, "__envinit_fec="))
+			inFEC = true
+			if currentInterface != "" && snapshot.FEC[currentInterface] == nil {
+				snapshot.FEC[currentInterface] = map[string]int64{}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "__envinit_driver=") {
+			parts := strings.SplitN(strings.TrimPrefix(line, "__envinit_driver="), ":", 2)
+			if len(parts) == 2 {
+				snapshot.Drivers[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
 			}
 			continue
 		}
 		if currentInterface == "" {
 			continue
 		}
+		if inFEC {
+			// Per-lane statistics are summed so before/after stay comparable.
+			for _, match := range fecStatPattern.FindAllStringSubmatch(line, -1) {
+				value, err := strconv.ParseInt(match[2], 10, 64)
+				if err != nil {
+					continue
+				}
+				snapshot.FEC[currentInterface][strings.ToLower(match[1])] += value
+			}
+			continue
+		}
 		name, value, ok := parseNICCounterLine(line)
 		if !ok {
 			continue
 		}
-		counters[currentInterface][name] = value
+		snapshot.Interfaces[currentInterface][name] = value
 	}
-	return counters
+	return snapshot
 }
 
 func parseNICCounterLine(line string) (string, int64, bool) {
@@ -229,62 +266,120 @@ func parseNICCounterLine(line string) (string, int64, bool) {
 	return name, value, true
 }
 
+// compareNICCounterSnapshots classifies counter deltas against the whitelist.
+// Whitelisted deltas can only warn; only missing data is a failure.
 func compareNICCounterSnapshots(opts Options, targets []Target, before map[string]nicCounterSnapshot, after map[string]nicCounterSnapshot) []string {
 	if opts.DryRun {
 		return nil
 	}
+	whitelist := opts.counterWhitelist()
 	var failures []string
 	var rows []nicCounterRow
-	abnormalCount := 0
+	unrecognized := map[string]bool{}
 	for _, target := range targets {
-		targetBefore, beforeOK := before[target.Name]
-		targetAfter, afterOK := after[target.Name]
+		targetBefore, beforeOK := before[targetKey(target)]
+		targetAfter, afterOK := after[targetKey(target)]
 		if !beforeOK || !afterOK {
+			failures = append(failures, fmt.Sprintf("nic-counters %s: no counter snapshot was collected; counters cannot be judged", target.Name))
 			continue
 		}
-		interfaces := targetCounterInterfaces(opts.Bundle, target)
-		for _, iface := range interfaces {
+		for _, iface := range targetCounterInterfaces(opts.Bundle, target) {
 			beforeCounters := targetBefore.Interfaces[iface]
 			afterCounters := targetAfter.Interfaces[iface]
-			if len(beforeCounters) == 0 && len(afterCounters) == 0 {
-				fmt.Fprintf(opts.Output, "WARN nic-counters %s %s: no matching ethtool counters found\n", target.Name, iface)
+			driver := firstNonEmpty(targetAfter.Drivers[iface], targetBefore.Drivers[iface], "unknown")
+			if len(beforeCounters) == 0 || len(afterCounters) == 0 {
+				failures = append(failures, fmt.Sprintf("nic-counters %s %s: no counter data collected from ethtool -S (driver=%s); missing data is not the same as clean counters", target.Name, iface, driver))
 				continue
 			}
-			names := unionCounterNames(beforeCounters, afterCounters)
-			for _, name := range names {
-				delta := afterCounters[name] - beforeCounters[name]
+			for _, name := range unionCounterNames(beforeCounters, afterCounters) {
 				if beforeCounters[name] == 0 && afterCounters[name] == 0 {
 					continue
 				}
-				status := "SAME"
-				failure := false
-				if delta < 0 {
-					status = "WARN"
-				} else if delta > 0 && isAbnormalNICCounter(name) {
-					status = "FAIL"
-					failure = true
-					abnormalCount++
-				} else if delta > 0 {
-					status = "INFO"
+				row, ok := counterRow(whitelist, name, beforeCounters[name], afterCounters[name], unrecognized)
+				if !ok {
+					continue
 				}
-				rows = append(rows, nicCounterRow{
-					Status:  status,
-					Node:    target.Name,
-					Iface:   iface,
-					Counter: name,
-					Before:  beforeCounters[name],
-					After:   afterCounters[name],
-					Delta:   delta,
-					Failure: failure,
-				})
+				row.Node = target.Name
+				row.Iface = iface
+				rows = append(rows, row)
+				if row.State == resultStateWarn {
+					opts.warnf("nic-counters %s %s: %s %s (%d -> %d)", target.Name, iface, name, row.Status, row.Before, row.After)
+				}
 			}
+			rows = append(rows, fecCounterRows(opts, whitelist, target.Name, iface, driver, targetBefore.FEC[iface], targetAfter.FEC[iface], unrecognized)...)
 		}
 	}
 	printNICCounterTable(opts.Output, rows)
-	if abnormalCount > 0 {
-		failures = append(failures, fmt.Sprintf("nic-counters detected %d abnormal counter delta(s); see NIC counter delta summary", abnormalCount))
-	}
+	printUnrecognizedCounters(opts.Output, "nic-counters", unrecognized)
 	return failures
+}
+
+// counterRow classifies one counter delta. It returns false for names that are
+// not in the whitelist, which are ignored and only listed as unrecognized.
+func counterRow(whitelist *counterWhitelist, name string, beforeValue, afterValue int64, unrecognized map[string]bool) (nicCounterRow, bool) {
+	class := whitelist.classify(name)
+	if class == counterClassIgnore {
+		unrecognized[name] = true
+		return nicCounterRow{}, false
+	}
+	delta := afterValue - beforeValue
+	row := nicCounterRow{Counter: name, Before: beforeValue, After: afterValue, Delta: delta}
+	switch {
+	case delta < 0:
+		row.Status = "RESET"
+		row.State = resultStateWarn
+	case delta == 0:
+		row.Status = "SAME"
+		row.State = resultStatePass
+	case class == counterClassWarn:
+		row.Status = "WARN"
+		row.State = resultStateWarn
+	default:
+		row.Status = "PASS"
+		row.State = resultStatePass
+	}
+	row.Failure = row.State == resultStateFail
+	return row, true
+}
+
+func fecCounterRows(opts Options, whitelist *counterWhitelist, node, iface, driver string, before, after map[string]int64, unrecognized map[string]bool) []nicCounterRow {
+	if len(before) == 0 || len(after) == 0 {
+		opts.warnf("nic-counters %s %s: FEC statistics were not collected (ethtool --include-statistics --show-fec returned no statistics; driver=%s)", node, iface, driver)
+		return nil
+	}
+	var rows []nicCounterRow
+	for _, key := range unionCounterNames(before, after) {
+		if before[key] == 0 && after[key] == 0 {
+			continue
+		}
+		row, ok := counterRow(whitelist, key, before[key], after[key], unrecognized)
+		if !ok {
+			continue
+		}
+		row.Node = node
+		row.Iface = iface
+		row.Counter = "fec." + key
+		rows = append(rows, row)
+		if row.State == resultStateWarn {
+			opts.warnf("nic-counters %s %s: fec.%s %s (%d -> %d)", node, iface, key, row.Status, row.Before, row.After)
+		}
+	}
+	return rows
+}
+
+func printUnrecognizedCounters(output io.Writer, label string, unrecognized map[string]bool) {
+	names := sortedUnrecognized(unrecognized)
+	if len(names) == 0 {
+		return
+	}
+	const limit = 40
+	shown := names
+	suffix := ""
+	if len(names) > limit {
+		shown = names[:limit]
+		suffix = fmt.Sprintf(" ... and %d more", len(names)-limit)
+	}
+	fmt.Fprintf(output, "INFO %s: %d unrecognized counter name(s) ignored (not in the whitelist): %s%s\n", label, len(names), strings.Join(shown, ", "), suffix)
 }
 
 func unionCounterNames(before map[string]int64, after map[string]int64) []string {
@@ -316,14 +411,14 @@ func printNICCounterTable(output io.Writer, rows []nicCounterRow) {
 		return
 	}
 	if len(rows) == 0 {
-		fmt.Fprintln(output, "PASS nic-counters no nonzero counters or counter deltas")
+		fmt.Fprintln(output, "PASS nic-counters no whitelisted counter changed")
 		return
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		left := rows[i]
 		right := rows[j]
-		if left.Failure != right.Failure {
-			return left.Failure
+		if left.State != right.State {
+			return stateOrder(left.State) < stateOrder(right.State)
 		}
 		for _, pair := range [][2]string{
 			{left.Node, right.Node},
@@ -364,11 +459,18 @@ func printNICCounterTable(output io.Writer, rows []nicCounterRow) {
 	fmt.Fprintln(output, formatTableLine(headers, widths))
 	fmt.Fprintln(output, formatTableSeparator(widths))
 	for idx, cells := range tableRows {
-		line := formatTableLine(cells, widths)
-		if rows[idx].Failure {
-			line = redText(line)
-		}
-		fmt.Fprintln(output, line)
+		fmt.Fprintln(output, colorizeState(rows[idx].State, formatTableLine(cells, widths)))
+	}
+}
+
+func stateOrder(state string) int {
+	switch state {
+	case resultStateFail:
+		return 0
+	case resultStateWarn:
+		return 1
+	default:
+		return 2
 	}
 }
 
@@ -376,7 +478,7 @@ func collectRDMADeviceCounterSnapshots(opts Options, targets []Target, groupsByT
 	snapshots := map[string]rdmaDeviceCounterSnapshot{}
 	var failures []string
 	for _, target := range targets {
-		devices := rdmaCounterDevices(groupsByTarget[target.Name])
+		devices := rdmaCounterDevices(groupsByTarget[targetKey(target)])
 		if len(devices) == 0 {
 			continue
 		}
@@ -392,7 +494,7 @@ func collectRDMADeviceCounterSnapshots(opts Options, targets []Target, groupsByT
 			fmt.Fprintf(opts.Output, "FAIL %s\n", message)
 			continue
 		}
-		snapshots[target.Name] = rdmaDeviceCounterSnapshot{Devices: parseRDMADeviceCounterOutput(output)}
+		snapshots[targetKey(target)] = rdmaDeviceCounterSnapshot{Devices: parseRDMADeviceCounterOutput(output)}
 	}
 	return snapshots, failures
 }
@@ -462,61 +564,61 @@ func compareRDMADeviceCounterSnapshots(opts Options, targets []Target, groupsByT
 	if opts.DryRun {
 		return nil
 	}
+	whitelist := opts.counterWhitelist()
+	var failures []string
 	var rows []rdmaDeviceCounterRow
-	abnormalCount := 0
+	unrecognized := map[string]bool{}
 	for _, target := range targets {
-		targetBefore, beforeOK := before[target.Name]
-		targetAfter, afterOK := after[target.Name]
+		targetBefore, beforeOK := before[targetKey(target)]
+		targetAfter, afterOK := after[targetKey(target)]
 		if !beforeOK || !afterOK {
+			failures = append(failures, fmt.Sprintf("rdma-device-counters %s: no counter snapshot was collected; counters cannot be judged", target.Name))
 			continue
 		}
-		devices := rdmaCounterDevices(groupsByTarget[target.Name])
+		devices := rdmaCounterDevices(groupsByTarget[targetKey(target)])
 		for _, device := range devices {
 			ports := unionRDMADevicePorts(targetBefore.Devices[device], targetAfter.Devices[device])
 			if len(ports) == 0 {
-				fmt.Fprintf(opts.Output, "WARN rdma-device-counters %s %s: no sysfs counters found\n", target.Name, device)
+				failures = append(failures, fmt.Sprintf("rdma-device-counters %s %s: no sysfs counters found; missing data is not the same as clean counters", target.Name, device))
 				continue
 			}
 			for _, port := range ports {
 				beforeCounters := targetBefore.Devices[device][port]
 				afterCounters := targetAfter.Devices[device][port]
-				names := unionCounterNames(beforeCounters, afterCounters)
-				for _, name := range names {
-					delta := afterCounters[name] - beforeCounters[name]
+				if len(beforeCounters) == 0 || len(afterCounters) == 0 {
+					failures = append(failures, fmt.Sprintf("rdma-device-counters %s %s port %s: no counter data collected; missing data is not the same as clean counters", target.Name, device, port))
+					continue
+				}
+				for _, name := range unionCounterNames(beforeCounters, afterCounters) {
 					if beforeCounters[name] == 0 && afterCounters[name] == 0 {
 						continue
 					}
-					status := "SAME"
-					failure := false
-					if delta < 0 {
-						status = "WARN"
-					} else if delta > 0 && isAbnormalRDMACounter(name) {
-						status = "FAIL"
-						failure = true
-						abnormalCount++
-					} else if delta > 0 {
-						status = "INFO"
+					row, ok := counterRow(whitelist, name, beforeCounters[name], afterCounters[name], unrecognized)
+					if !ok {
+						continue
 					}
 					rows = append(rows, rdmaDeviceCounterRow{
-						Status:  status,
+						Status:  row.Status,
+						State:   row.State,
 						Node:    target.Name,
 						Device:  device,
 						Port:    port,
 						Counter: name,
-						Before:  beforeCounters[name],
-						After:   afterCounters[name],
-						Delta:   delta,
-						Failure: failure,
+						Before:  row.Before,
+						After:   row.After,
+						Delta:   row.Delta,
+						Failure: row.Failure,
 					})
+					if row.State == resultStateWarn {
+						opts.warnf("rdma-device-counters %s %s port %s: %s %s (%d -> %d)", target.Name, device, port, name, row.Status, row.Before, row.After)
+					}
 				}
 			}
 		}
 	}
 	printRDMADeviceCounterTable(opts.Output, rows, opts.counterStage)
-	if abnormalCount > 0 {
-		return []string{fmt.Sprintf("rdma-device-counters detected %d abnormal counter delta(s); see RDMA device counter delta summary", abnormalCount)}
-	}
-	return nil
+	printUnrecognizedCounters(opts.Output, "rdma-device-counters", unrecognized)
+	return failures
 }
 
 func unionRDMADevicePorts(before map[string]map[string]int64, after map[string]map[string]int64) []string {
@@ -536,7 +638,7 @@ func unionRDMADevicePorts(before map[string]map[string]int64, after map[string]m
 		seen[port] = true
 		ports = append(ports, port)
 	}
-	sort.Strings(ports)
+	sort.SliceStable(ports, func(i, j int) bool { return comparePortValues(ports[i], ports[j]) < 0 })
 	return ports
 }
 
@@ -552,26 +654,26 @@ func printRDMADeviceCounterTable(output io.Writer, rows []rdmaDeviceCounterRow, 
 		return
 	}
 	if len(rows) == 0 {
-		fmt.Fprintln(output, "PASS rdma-device-counters no nonzero counters or counter deltas")
+		fmt.Fprintln(output, "PASS rdma-device-counters no whitelisted counter changed")
 		return
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		left := rows[i]
 		right := rows[j]
-		if left.Failure != right.Failure {
-			return left.Failure
+		if left.State != right.State {
+			return stateOrder(left.State) < stateOrder(right.State)
 		}
-		for _, pair := range [][2]string{
-			{left.Node, right.Node},
-			{left.Device, right.Device},
-			{left.Port, right.Port},
-			{left.Counter, right.Counter},
-		} {
-			if pair[0] != pair[1] {
-				return pair[0] < pair[1]
-			}
+		if order := compareOrderedStrings(
+			[2]string{left.Node, right.Node},
+			[2]string{left.Device, right.Device},
+		); order != 0 {
+			return order < 0
 		}
-		return false
+		// The port keeps its place in the key order, but compares numerically.
+		if order := comparePortValues(left.Port, right.Port); order != 0 {
+			return order < 0
+		}
+		return left.Counter < right.Counter
 	})
 	headers := []string{"STATUS", "NODE", "DEVICE", "PORT", "COUNTER", "BEFORE", "AFTER", "DELTA"}
 	widths := make([]int, len(headers))
@@ -601,22 +703,8 @@ func printRDMADeviceCounterTable(output io.Writer, rows []rdmaDeviceCounterRow, 
 	fmt.Fprintln(output, formatTableLine(headers, widths))
 	fmt.Fprintln(output, formatTableSeparator(widths))
 	for idx, cells := range tableRows {
-		line := formatTableLine(cells, widths)
-		if rows[idx].Failure {
-			line = redText(line)
-		}
-		fmt.Fprintln(output, line)
+		fmt.Fprintln(output, colorizeState(rows[idx].State, formatTableLine(cells, widths)))
 	}
-}
-
-func isAbnormalRDMACounter(name string) bool {
-	lower := strings.ToLower(name)
-	for _, token := range roceAbnormalCounterTokens() {
-		if strings.Contains(lower, token) {
-			return true
-		}
-	}
-	return false
 }
 
 func formatTableLine(cells []string, widths []int) string {
@@ -646,63 +734,17 @@ func redText(value string) string {
 	return "\033[31m" + value + "\033[0m"
 }
 
-func isAbnormalNICCounter(name string) bool {
-	lower := strings.ToLower(name)
-	// mlx5 exposes per-lane FEC-corrected bits under the historical
-	// rx_err_lane_N_phy names. They are pre-FEC observations, not uncorrectable
-	// packet errors, so retain their deltas as INFO instead of failing a check.
-	if isFECcorrectedLaneCounter(lower) {
-		return false
-	}
-	for _, token := range roceAbnormalCounterTokens() {
-		if strings.Contains(lower, token) {
-			return true
+// preflightCounterTools refuses to start a check when ethtool is missing: the
+// counter stage would otherwise report "no data" as if it were clean.
+func preflightCounterTools(opts Options, targets []Target) error {
+	for _, target := range targets {
+		output, err := runCheckCommand(opts, target, "command -v ethtool >/dev/null 2>&1 && echo present || echo missing")
+		if err != nil {
+			return fmt.Errorf("verify ethtool on %s: %w", target.Name, err)
+		}
+		if !strings.Contains(output, "present") {
+			return fmt.Errorf("ethtool is not installed on %s; install it before running check", target.Name)
 		}
 	}
-	return false
-}
-
-func isFECcorrectedLaneCounter(name string) bool {
-	if !strings.HasPrefix(name, "rx_err_lane_") || !strings.HasSuffix(name, "_phy") {
-		return false
-	}
-	lane := strings.TrimSuffix(strings.TrimPrefix(name, "rx_err_lane_"), "_phy")
-	_, err := strconv.Atoi(lane)
-	return err == nil
-}
-
-func roceAbnormalCounterTokens() []string {
-	return []string{
-		"port_xmit_discards",
-		"port_rcv_errors",
-		"packet_seq_err",
-		"local_ack_timeout_err",
-		"out_of_sequence",
-		"port_xmit_wait",
-		"np_cnp_sent",
-		"rp_cnp_handled",
-		"rx_prio0_buf_discard",
-		"rx_prio1_buf_discard",
-		"rx_prio2_buf_discard",
-		"rx_prio3_buf_discard",
-		"rx_prio4_buf_discard",
-		"rx_prio5_buf_discard",
-		"rx_prio6_buf_discard",
-		"rx_prio7_buf_discard",
-		"timeout",
-		"drop",
-		"discard",
-		"crc",
-		"uncorrect",
-		"err",
-		"error",
-		"retrans",
-		"out_of_buffer",
-		"overrun",
-		"nak",
-		"seq",
-		"duplicate",
-		"link_downed",
-		"vl15_dropped",
-	}
+	return nil
 }

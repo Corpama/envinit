@@ -15,8 +15,6 @@ import (
 	"time"
 )
 
-const probeRecoveryFile = "/var/lib/envinit/rdma-probe.json"
-
 type probeRecovery struct {
 	Version     int    `json:"version"`
 	Interface   string `json:"interface"`
@@ -35,17 +33,17 @@ func (a *App) recoverInterruptedProbe() error {
 	}
 	var state probeRecovery
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return fmt.Errorf("needs attention: invalid RDMA probe recovery state %s: %w", path, err)
+		return fmt.Errorf("%w: invalid RDMA probe recovery state %s: %w", ErrManualIntervention, path, err)
 	}
 	if state.Version != 1 || state.Interface == "" || state.MAC == "" {
-		return fmt.Errorf("needs attention: invalid RDMA probe recovery identity in %s", path)
+		return fmt.Errorf("%w: invalid RDMA probe recovery identity in %s", ErrManualIntervention, path)
 	}
 	iface, err := net.InterfaceByName(state.Interface)
 	if err != nil {
-		return fmt.Errorf("needs attention: cannot recover probe interface %s: %w", state.Interface, err)
+		return fmt.Errorf("%w: cannot recover probe interface %s: %w", ErrManualIntervention, state.Interface, err)
 	}
 	if !strings.EqualFold(iface.HardwareAddr.String(), state.MAC) {
-		return fmt.Errorf("needs attention: probe recovery MAC mismatch for %s", state.Interface)
+		return fmt.Errorf("%w: probe recovery MAC mismatch for %s", ErrManualIntervention, state.Interface)
 	}
 	if state.RestoreDown && iface.Flags&net.FlagUp != 0 {
 		showCtx, cancelShow := context.WithTimeout(context.Background(), probeCommandTimeout)
@@ -60,12 +58,12 @@ func (a *App) recoverInterruptedProbe() error {
 		}
 		for _, l := range links {
 			if l.Master != "" {
-				return fmt.Errorf("needs attention: %s changed after interrupted probe; refusing to bring it down", state.Interface)
+				return fmt.Errorf("%w: %s changed after interrupted probe; refusing to bring it down", ErrManualIntervention, state.Interface)
 			}
 			for _, address := range l.Addresses {
 				ip := net.ParseIP(address.Address)
 				if ip != nil && !ip.IsLinkLocalUnicast() {
-					return fmt.Errorf("needs attention: %s gained address %s after interrupted probe; refusing to bring it down", state.Interface, address.Address)
+					return fmt.Errorf("%w: %s gained address %s after interrupted probe; refusing to bring it down", ErrManualIntervention, state.Interface, address.Address)
 				}
 			}
 		}

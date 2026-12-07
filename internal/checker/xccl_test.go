@@ -779,7 +779,7 @@ func TestXCCLDryRunIgnoresLegacyGroupCountAndResolvesActualDevices(t *testing.T)
 	if err != nil {
 		t.Fatalf("resolve XCCL groups: %v", err)
 	}
-	groups := resolved[target.Name]
+	groups := resolved[targetKey(target)]
 	if len(groups) != 2 || groups[0].IBDevice != "mlx5_1" || groups[1].IBDevice != "mlx5_2" {
 		t.Fatalf("XCCL dry-run must use all inventory NICs and actual devices, got %#v", groups)
 	}
@@ -927,10 +927,11 @@ func TestGeneratedXCCLShellIsPortableSyntax(t *testing.T) {
 		"ssh-wrapper":    xcclSSHWrapper(checkCfg, workDir),
 		"install-multi":  xcclInstallRuntimeCommand(cfg, workDir, true),
 		"install-single": xcclInstallRuntimeCommand(cfg, workDir, false),
-		"authorize":      xcclAuthorizeKeyCommand(workDir, "envinit-xccl-run"),
+		"authorize":      xcclAuthorizeKeyCommand("/tmp/envinit-xccl-check", workDir, "envinit-xccl-run"),
 		"cleanup-multi":  xcclCleanupCommand(workDir, "envinit-xccl-run", true),
 		"cleanup-single": xcclCleanupCommand(workDir, "envinit-xccl-run", false),
-		"tracked-mpirun": xcclTrackedMPIRunCommand(workDir, []string{"mpirun", "-n", "2"}),
+		"tracked-mpirun": xcclTrackedMPIRunCommand(workDir, "envinit-xccl-run", true, []string{"192.168.32.11", "192.168.32.12"}, []string{"mpirun", "-n", "2"}),
+		"tracked-single": xcclTrackedMPIRunCommand(workDir, "envinit-xccl-run", false, nil, []string{"mpirun", "-n", "2"}),
 	}
 	for name, script := range scripts {
 		t.Run(name, func(t *testing.T) {
@@ -963,6 +964,95 @@ func TestCollectXCCLRuntimeLogsReadsPerHostLogDir(t *testing.T) {
 	}
 	if len(hosts) != 2 || !strings.Contains(commands[0], "/tmp/envinit-xccl-check/run/logs") {
 		t.Fatalf("expected per-host log collection, hosts=%v command=%s", hosts, strings.Join(commands, "\n"))
+	}
+}
+
+func TestXCCLAuthorizeSweepsStaleMarkersAndAudits(t *testing.T) {
+	command := xcclAuthorizeKeyCommand("/tmp/envinit-xccl-check", "/tmp/envinit-xccl-check/run", "envinit-xccl-run")
+	for _, want := range []string{
+		"envinit-xccl-sweep removed marker",
+		"audit sweep-removed",
+		"audit sweep-kept-unparsed",
+		"audit authorize 'envinit-xccl-run'",
+		xcclAuditLogName,
+		// A marker whose run directory still exists belongs to a live run.
+		`[ -e '/tmp/envinit-xccl-check'/"$sweep_id" ]`,
+	} {
+		if !strings.Contains(command, want) {
+			t.Fatalf("expected %q in authorize command:\n%s", want, command)
+		}
+	}
+}
+
+func TestXCCLSweepRemovesOnlyDeadRunAuthorizations(t *testing.T) {
+	home := t.TempDir()
+	workRoot := filepath.Join(home, "work")
+	if err := os.MkdirAll(filepath.Join(workRoot, "ab12cd34"), 0o700); err != nil {
+		t.Fatalf("create live run dir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		t.Fatalf("create ssh dir: %v", err)
+	}
+	authorized := filepath.Join(home, ".ssh", "authorized_keys")
+	content := strings.Join([]string{
+		"ssh-ed25519 AAAAoperator operator@desk",
+		"ssh-ed25519 AAAAlive envinit-xccl-ab12cd34",
+		"ssh-ed25519 AAAdead envinit-xccl-deadbeef",
+		"ssh-ed25519 AAAAodd envinit-xccl-not-hex",
+		"",
+	}, "\n")
+	if err := os.WriteFile(authorized, []byte(content), 0o600); err != nil {
+		t.Fatalf("write authorized_keys: %v", err)
+	}
+	script := xcclAuditFunction() + "; " + xcclSweepStaleAuthorizationCommand(workRoot)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run sweep: %v\n%s\n%s", err, output, script)
+	}
+	if !strings.Contains(string(output), "envinit-xccl-sweep removed marker envinit-xccl-deadbeef") {
+		t.Fatalf("sweep did not report the dead marker:\n%s", output)
+	}
+	after, err := os.ReadFile(authorized)
+	if err != nil {
+		t.Fatalf("read authorized_keys: %v", err)
+	}
+	got := string(after)
+	if !strings.Contains(got, "AAAAoperator") || !strings.Contains(got, "envinit-xccl-ab12cd34") || !strings.Contains(got, "envinit-xccl-not-hex") {
+		t.Fatalf("sweep removed a key it must keep:\n%s", got)
+	}
+	if strings.Contains(got, "deadbeef") {
+		t.Fatalf("sweep kept a dead run authorization:\n%s", got)
+	}
+	audit, err := os.ReadFile(filepath.Join(home, ".ssh", xcclAuditLogName))
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	if !strings.Contains(string(audit), "sweep-removed envinit-xccl-deadbeef") {
+		t.Fatalf("audit log is missing the sweep record:\n%s", audit)
+	}
+}
+
+func TestXCCLMultiHostMPIRunRevokesAuthorizationOnExit(t *testing.T) {
+	command := xcclTrackedMPIRunCommand("/tmp/envinit-xccl-check/run", "envinit-xccl-run", true, []string{"192.168.32.11"}, []string{"mpirun", "-n", "2"})
+	for _, want := range []string{
+		"trap xccl_revoke EXIT",
+		"trap 'xccl_revoke; exit 143' HUP INT TERM",
+		"awk -v marker='envinit-xccl-run'",
+		"192.168.32.11",
+		"xccl_status=$?",
+	} {
+		if !strings.Contains(command, want) {
+			t.Fatalf("expected %q in tracked mpirun command:\n%s", want, command)
+		}
+	}
+	if strings.Contains(command, "exec 'mpirun'") {
+		t.Fatalf("multi-host mpirun must not exec, the exit trap would be lost:\n%s", command)
+	}
+	single := xcclTrackedMPIRunCommand("/tmp/envinit-xccl-check/run", "envinit-xccl-run", false, nil, []string{"mpirun", "-n", "2"})
+	if !strings.Contains(single, "exec 'mpirun'") || strings.Contains(single, "authorized_keys") {
+		t.Fatalf("single-host mpirun must stay a plain exec without SSH handling:\n%s", single)
 	}
 }
 

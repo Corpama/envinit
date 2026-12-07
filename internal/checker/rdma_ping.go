@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -416,12 +417,12 @@ func rdmaPingItems(bundle spec.Bundle, source Target, destination Target) ([]rdm
 }
 
 func runRDMAPingOne(opts Options, source Target, destination Target, item rdmaPingItem) error {
-	args := rdmaPingArgs(opts.Bundle.Check, item)
+	command := rdmaPingCommand(rdmaPingArgs(opts.Bundle.Check, item))
 	if opts.DryRun {
-		fmt.Fprintf(opts.Output, "dry-run rdma-ping %s: %s\n", source.Name, shellJoin(args))
+		fmt.Fprintf(opts.Output, "dry-run rdma-ping %s: %s\n", source.Name, command)
 		return nil
 	}
-	output, err := runCheckCommand(opts, source, shellJoin(args))
+	output, err := runCheckCommand(opts, source, command)
 	path := fmt.Sprintf("%s %s -> %s %s(%s)", source.Name, firstNonEmpty(item.SourceName, rdmaLabel(item.SourceIndex)), destination.Name, firstNonEmpty(item.DestinationName, rdmaLabel(item.DestinationIndex)), item.DestinationIP)
 	if opts.checkTUI != nil {
 		raw := fmt.Sprintf("RAW rdma-ping %s\n%s", path, firstNonEmpty(strings.TrimSpace(output), "(no stdout captured)"))
@@ -433,10 +434,33 @@ func runRDMAPingOne(opts Options, source Target, destination Target, item rdmaPi
 	if err != nil {
 		return fmt.Errorf("ping %s: %s", path, pingFailureSummary(output, err))
 	}
-	if strings.Contains(output, " 0% packet loss") {
+	if pingReportsNoLoss(output) {
 		return nil
 	}
 	return fmt.Errorf("ping %s: %s", path, pingFailureSummary(output, nil))
+}
+
+// pingReportsNoLoss reads the loss percentage from the statistics line instead of
+// matching one exact English spelling. The command runs under a C locale, so the
+// wording is stable, and the number itself no longer depends on it.
+func pingReportsNoLoss(output string) bool {
+	line := packetLossLine(output)
+	if line == "" {
+		return false
+	}
+	percent := strings.Index(line, "%")
+	if percent <= 0 {
+		return false
+	}
+	start := percent
+	for start > 0 && line[start-1] >= '0' && line[start-1] <= '9' {
+		start--
+	}
+	value, err := strconv.Atoi(line[start:percent])
+	if err != nil {
+		return false
+	}
+	return value == 0
 }
 
 func pingFailureSummary(output string, err error) string {
@@ -495,6 +519,21 @@ func compactTableCell(text string) string {
 	return strings.Join(fields, " ")
 }
 
+// rdmaPingCommand forces a C locale: the verdict depends on the statistics line,
+// and a localized ping used to make every large-packet ping look like a failure.
+func rdmaPingCommand(args []string) string {
+	return "LC_ALL=C LANG=C " + shellJoin(args)
+}
+
+// pingPayloadOverhead returns the header bytes the payload has to leave room for:
+// 20 (IPv4) + 8 (ICMP), or 40 (IPv6) + 8 (ICMPv6).
+func pingPayloadOverhead(address string) int {
+	if ip := net.ParseIP(strings.TrimSpace(address)); ip != nil && ip.To4() == nil {
+		return 48
+	}
+	return 28
+}
+
 func rdmaPingArgs(cfg spec.CheckConfig, item rdmaPingItem) []string {
 	payload := item.PayloadSize
 	if payload <= 0 {
@@ -511,6 +550,10 @@ func rdmaPingArgs(cfg spec.CheckConfig, item rdmaPingItem) []string {
 	}
 }
 
+// maxPingPayloadOverhead is the largest header size a payload has to leave room
+// for (IPv6 + ICMPv6).
+const maxPingPayloadOverhead = 48
+
 func resolveRDMAPingPayloads(opts Options, source, destination Target, items []rdmaPingItem) error {
 	mtuCache := map[string]int{}
 	readMTU := func(target Target, iface string) (int, error) {
@@ -524,8 +567,8 @@ func resolveRDMAPingPayloads(opts Options, source, destination Target, items []r
 			return 0, fmt.Errorf("read MTU for %s on %s: %w", iface, target.Name, err)
 		}
 		mtu, err := strconv.Atoi(strings.TrimSpace(output))
-		if err != nil || mtu <= 28 || mtu > 65535 {
-			return 0, fmt.Errorf("invalid MTU %q for %s on %s; expected an integer in 29..65535", strings.TrimSpace(output), iface, target.Name)
+		if err != nil || mtu <= maxPingPayloadOverhead || mtu > 65535 {
+			return 0, fmt.Errorf("invalid MTU %q for %s on %s; expected an integer in %d..65535", strings.TrimSpace(output), iface, target.Name, maxPingPayloadOverhead+1)
 		}
 		mtuCache[key] = mtu
 		return mtu, nil
@@ -539,7 +582,9 @@ func resolveRDMAPingPayloads(opts Options, source, destination Target, items []r
 		if err != nil {
 			return err
 		}
-		items[idx].PayloadSize = minInt(sourceMTU, destinationMTU) - 28
+		// The overhead depends on the address family of the destination, so an
+		// IPv6 path must not be given an IPv4-sized payload.
+		items[idx].PayloadSize = minInt(sourceMTU, destinationMTU) - pingPayloadOverhead(items[idx].DestinationIP)
 		if items[idx].PayloadSize <= 0 {
 			return fmt.Errorf("computed RDMA ping payload is invalid for %s -> %s", source.Name, destination.Name)
 		}

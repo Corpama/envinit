@@ -31,6 +31,7 @@ type checkReport struct {
 	logErr   error
 	status   string
 	finalErr string
+	warnings []string
 }
 
 type checkReportDocument struct {
@@ -42,6 +43,7 @@ type checkReportDocument struct {
 	Error         string             `json:"error,omitempty"`
 	Stages        []checkReportStage `json:"stages"`
 	Counters      []string           `json:"counter_summaries,omitempty"`
+	Warnings      []string           `json:"warnings,omitempty"`
 	Retests       []checkReportItem  `json:"retests,omitempty"`
 }
 
@@ -52,8 +54,11 @@ type checkReportStage struct {
 }
 
 type checkReportItem struct {
-	ID      string                `json:"id"`
-	Status  string                `json:"status"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	// State is the three-state verdict (pass/warn/fail) so consumers do not have
+	// to interpret the status text.
+	State   string                `json:"state"`
 	Cells   []string              `json:"cells"`
 	Detail  string                `json:"detail,omitempty"`
 	Plot    *checkTUIPlotPoint    `json:"plot,omitempty"`
@@ -61,15 +66,158 @@ type checkReportItem struct {
 }
 
 func newCheckReport(stages, hosts []string) (*checkReport, error) {
-	dir, err := os.MkdirTemp("", "envinit-check-report-")
+	return newCheckReportIn(checkReportStagingDir(), stages, hosts)
+}
+
+// newCheckReportIn stages the raw logs in a dedicated directory instead of the
+// shared system temp directory, so an interrupted run leaves a predictable
+// location that the next start sweeps.
+func newCheckReportIn(base string, stages, hosts []string) (*checkReport, error) {
+	if strings.TrimSpace(base) == "" {
+		base = os.TempDir()
+	}
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return nil, err
+	}
+	// The owning pid is part of the name so a concurrent run's staging directory
+	// survives the startup sweep of another process.
+	dir, err := os.MkdirTemp(base, fmt.Sprintf("check-report-%d-", os.Getpid()))
 	if err != nil {
 		return nil, err
 	}
+	// The report is an internal acceptance artifact: it keeps the raw values so
+	// results can be matched against the machines and commands that produced
+	// them. Nothing is redacted.
 	return &checkReport{dir: dir, started: time.Now(), hosts: append([]string(nil), hosts...), stages: append([]string(nil), stages...), tables: map[string]checkTUITable{}, logs: map[string]*os.File{}, status: "incomplete"}, nil
 }
 
+// checkReportStagingDir keeps raw check logs next to the persisted reports
+// instead of in the shared system temp directory, and falls back the same way
+// the persisted report does when the system location is not writable.
+func checkReportStagingDir() string {
+	base := filepath.Join(checkReportBaseDir(), ".staging")
+	if checkReportDirWritable(base) {
+		return base
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		fallback := filepath.Join(home, ".envinit", "check-reports", ".staging")
+		if checkReportDirWritable(fallback) {
+			return fallback
+		}
+	}
+	return os.TempDir()
+}
+
+// sweepCheckReportStaging removes staging directories left behind by a killed
+// run. Directories owned by a live process are kept, so a concurrent check is
+// never disturbed.
+func sweepCheckReportStaging(base string) {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "check-report-") {
+			continue
+		}
+		if stagingOwnerAlive(entry.Name(), "check-report-") {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+	}
+}
+
+// checkReportDir is the fixed location for persisted check reports. A relative
+// path made the report land wherever the operator happened to start the command,
+// which is why reports were so often "lost".
+const checkReportDir = "/var/lib/envinit/check-reports"
+
+// checkReportBaseDir allows an operator (and the tests) to redirect reports
+// without changing the default location.
+func checkReportBaseDir() string {
+	if override := strings.TrimSpace(os.Getenv("ENVINIT_CHECK_REPORT_DIR")); override != "" {
+		return override
+	}
+	return checkReportDir
+}
+
 func defaultCheckReportPath(started time.Time) string {
-	return filepath.Join(".", "check-reports", "check-"+started.Format("20060102-150405")+".zip")
+	return filepath.Join(checkReportBaseDir(), "check-"+started.Format("20060102-150405")+".zip")
+}
+
+// resolveCheckReportPath returns the fixed report path, falling back to the
+// operator's home directory when the system location is not writable (running
+// the check without root).
+func resolveCheckReportPath(started time.Time) string {
+	name := "check-" + started.Format("20060102-150405") + ".zip"
+	base := checkReportBaseDir()
+	if checkReportDirWritable(base) {
+		return filepath.Join(base, name)
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		fallback := filepath.Join(home, ".envinit", "check-reports")
+		if checkReportDirWritable(fallback) {
+			return filepath.Join(fallback, name)
+		}
+	}
+	return defaultCheckReportPath(started)
+}
+
+func checkReportDirWritable(dir string) bool {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false
+	}
+	probe, err := os.CreateTemp(dir, ".probe-")
+	if err != nil {
+		return false
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+// reportLogWriter tees everything written to the console into the report, so a
+// run without the TUI still produces a report with its raw output.
+type reportLogWriter struct {
+	mu      sync.Mutex
+	inner   io.Writer
+	report  *checkReport
+	pending string
+}
+
+func newReportLogWriter(inner io.Writer, report *checkReport) *reportLogWriter {
+	return &reportLogWriter{inner: inner, report: report}
+}
+
+func (w *reportLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	written, err := w.inner.Write(p)
+	w.pending += string(p)
+	for {
+		idx := strings.IndexByte(w.pending, '\n')
+		if idx < 0 {
+			break
+		}
+		line := w.pending[:idx]
+		w.pending = w.pending[idx+1:]
+		// A log write problem must never break the run itself; it is recorded
+		// on the report and surfaced as a warning.
+		_ = w.report.appendLog("run", line)
+	}
+	return written, err
+}
+
+func (w *reportLogWriter) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if strings.TrimSpace(w.pending) == "" {
+		w.pending = ""
+		return
+	}
+	_ = w.report.appendLog("run", w.pending)
+	w.pending = ""
 }
 
 func (r *checkReport) close() {
@@ -79,6 +227,12 @@ func (r *checkReport) close() {
 		_ = file.Close()
 	}
 	_ = os.RemoveAll(r.dir)
+}
+
+func (r *checkReport) setWarnings(warnings []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.warnings = append([]string(nil), warnings...)
 }
 
 func (r *checkReport) setHosts(hosts []string) {
@@ -185,7 +339,9 @@ func (r *checkReport) finish(err error) {
 	if err != nil {
 		r.status = "failed"
 		r.finalErr = err.Error()
-		if errors.Is(err, errCheckCanceled) {
+		// A user abort is not a check failure: the two must stay distinguishable
+		// in the report, matching the "user canceled" exit code.
+		if errors.Is(err, errCheckCanceled) || errors.Is(err, errCheckItemAborted) || errors.Is(err, errCheckStageAborted) {
 			r.status = "cancelled"
 		}
 		if logErr := r.appendLogLocked("final", "FINAL ERROR: "+err.Error()); logErr != nil && r.logErr == nil {
@@ -197,13 +353,29 @@ func (r *checkReport) finish(err error) {
 func (r *checkReport) document() checkReportDocument {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	doc := checkReportDocument{SchemaVersion: 1, StartedAt: r.started.Format(time.RFC3339), Hosts: append([]string(nil), r.hosts...), Status: r.status, Error: r.finalErr, Counters: append([]string(nil), r.counters...)}
+	// Every collection is emitted as an array, never as null: a stage without a
+	// table is a normal outcome, and consumers should not have to special-case
+	// it.
+	doc := checkReportDocument{
+		SchemaVersion: 1,
+		StartedAt:     r.started.Format(time.RFC3339),
+		Hosts:         []string{},
+		Status:        r.status,
+		Error:         r.finalErr,
+		Stages:        []checkReportStage{},
+		Counters:      []string{},
+		Warnings:      []string{},
+		Retests:       []checkReportItem{},
+	}
+	doc.Hosts = append(doc.Hosts, r.hosts...)
+	doc.Counters = append(doc.Counters, r.counters...)
+	doc.Warnings = append(doc.Warnings, r.warnings...)
 	if !r.ended.IsZero() {
 		doc.EndedAt = r.ended.Format(time.RFC3339)
 	}
 	for _, stage := range r.stages {
 		table := r.tables[stage]
-		entry := checkReportStage{Name: stage, Headers: append([]string(nil), table.Headers...)}
+		entry := checkReportStage{Name: stage, Headers: append([]string{}, table.Headers...), Items: []checkReportItem{}}
 		for _, item := range table.Items {
 			entry.Items = append(entry.Items, reportItem(item))
 		}
@@ -216,7 +388,7 @@ func (r *checkReport) document() checkReportDocument {
 }
 
 func reportItem(item checkTUIItem) checkReportItem {
-	result := checkReportItem{ID: item.ID, Status: item.Status, Cells: append([]string(nil), item.Cells...), Detail: reportDetail(item.Detail)}
+	result := checkReportItem{ID: item.ID, Status: item.Status, State: stateForStatus(item.Status), Cells: append([]string{}, item.Cells...), Detail: reportDetail(item.Detail)}
 	if item.Plot != nil {
 		point := *item.Plot
 		point.AlgBW = finiteReportValue(point.AlgBW)
@@ -263,9 +435,6 @@ func (r *checkReport) export(path string) error {
 	r.mu.Lock()
 	logErr := r.logErr
 	r.mu.Unlock()
-	if logErr != nil {
-		return fmt.Errorf("raw log collection was incomplete: %w", logErr)
-	}
 	path = strings.TrimSpace(path)
 	if path == "" || filepath.Ext(path) != ".zip" {
 		return fmt.Errorf("export path must end in .zip")
@@ -274,7 +443,7 @@ func (r *checkReport) export(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(absolute), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(absolute), 0o700); err != nil {
 		return err
 	}
 	file, err := os.OpenFile(absolute, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -290,6 +459,11 @@ func (r *checkReport) export(path string) error {
 	}()
 	archive := zip.NewWriter(file)
 	doc := r.document()
+	if logErr != nil {
+		// Incomplete raw logs downgrade to a warning inside the report instead of
+		// throwing the whole archive away.
+		doc.Warnings = append(doc.Warnings, fmt.Sprintf("raw log collection was incomplete: %v", logErr))
+	}
 	jsonData, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
@@ -318,12 +492,14 @@ func (r *checkReport) export(path string) error {
 		if err != nil {
 			return err
 		}
-		entry, err := archive.Create("logs/" + reportLogName(stage))
-		if err == nil {
-			_, err = io.Copy(entry, input)
-		}
+		raw, readErr := io.ReadAll(input)
 		_ = input.Close()
-		if err != nil {
+		if readErr != nil {
+			return readErr
+		}
+		// Raw logs are archived unchanged: the report is an internal artifact
+		// and the original command output is what makes it useful.
+		if err := zipReportBytes(archive, "logs/"+reportLogName(stage), raw); err != nil {
 			return err
 		}
 	}
@@ -364,6 +540,12 @@ func formatCheckReport(doc checkReportDocument) string {
 			if item.Detail != "" {
 				fmt.Fprintf(&b, "  %s\n", strings.ReplaceAll(item.Detail, "\n", "\n  "))
 			}
+		}
+	}
+	if len(doc.Warnings) > 0 {
+		fmt.Fprintln(&b, "\n[Warnings]  需要注意但不阻塞验收")
+		for _, warning := range doc.Warnings {
+			fmt.Fprintf(&b, "WARN %s\n", warning)
 		}
 	}
 	if len(doc.Counters) > 0 {

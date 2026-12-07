@@ -144,25 +144,34 @@ func (a *App) prepareOwnedSysctl() error {
 		}
 	}
 	for key, value := range desired {
-		if old.Unowned[key] {
-			next.Unowned[key] = true
-			continue
-		}
 		entry, exists := old.Entries[key]
 		if !exists {
+			existingValues := map[string]bool{}
 			for _, line := range fileLines {
-				k, _, ok := parseSysctlLine(line)
+				k, v, ok := parseSysctlLine(line)
 				if ok && k == key {
 					entry.OriginalLines = append(entry.OriginalLines, line)
+					existingValues[normalizedSysctlValue(v)] = true
 				}
 			}
 			entry.OriginalRuntime = a.procSysctlValue(key)
+			// A parameter that already exists in the file is taken over instead
+			// of being left alone: leaving it alone would silently keep the
+			// configured value from ever taking effect.
+			for existing := range existingValues {
+				if existing == value {
+					a.logf("take over existing sysctl %s (value already %s)", key, value)
+					continue
+				}
+				a.logf("warning: %s already sets %s = %s; envinit overrides it with %s", sysctlFile, key, existing, value)
+			}
 		} else if entry.MAC != identities[key] {
 			entry.OriginalRuntime = a.procSysctlValue(key)
 		}
 		entry.Value = value
 		entry.MAC = identities[key]
 		next.Entries[key] = entry
+		delete(next.Unowned, key)
 	}
 	seen := map[string]bool{}
 	var out []string
@@ -173,13 +182,6 @@ func (a *App) prepareOwnedSysctl() error {
 			continue
 		}
 		if value, wanted := desired[key]; wanted {
-			if old.Unowned[key] {
-				if !seen[key] {
-					out = append(out, line)
-					seen[key] = true
-				}
-				continue
-			}
 			if !seen[key] {
 				out = append(out, key+" = "+value)
 				seen[key] = true
@@ -312,4 +314,89 @@ func (a *App) setAndVerifySysctl(key, value string) error {
 		return fmt.Errorf("sysctl %s did not converge to %s", key, value)
 	}
 	return nil
+}
+
+// networkApplyDeferredMode reports whether live interface changes are deferred
+// to the next boot. The network stage records the decision explicitly; a
+// standalone sysctl run falls back to the bundle setting.
+func (a *App) networkApplyDeferredMode() bool {
+	if a.deferredNetworkApply {
+		return true
+	}
+	return !a.Bundle.ApplyNetworkImmediately()
+}
+
+// finalizeDeferredSysctl closes the prepared sysctl transaction without
+// touching runtime values. In deferred mode the renamed interfaces do not exist
+// yet, so reading or writing their parameters would fail; the persisted
+// /etc/sysctl.conf is applied by the system at boot instead.
+func (a *App) finalizeDeferredSysctl() error {
+	if a.DryRun {
+		a.logf("dry-run: deferred network mode; would write %s only and skip runtime sysctl verification", sysctlFile)
+		return nil
+	}
+	var tx sysctlTransaction
+	if err := a.readSysctlState(sysctlTransactionFile, &tx); err != nil {
+		return err
+	}
+	if tx.Version != 1 {
+		return fmt.Errorf("missing prepared sysctl transaction")
+	}
+	a.logf("deferred network mode: only %s was written; runtime sysctl values apply after reboot", sysctlFile)
+	keys := make([]string, 0, len(tx.Next.Entries))
+	for key := range tx.Next.Entries {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	pending := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if tx.Next.Unowned[key] {
+			continue
+		}
+		iface := sysctlInterface(key)
+		if iface == "" {
+			continue
+		}
+		if a.pathExists("/sys/class/net/" + iface) {
+			continue
+		}
+		pending = append(pending, iface)
+	}
+	pending = uniqueSortedStrings(pending)
+	for _, iface := range pending {
+		a.logf("warning: interface %s does not exist yet; its sysctl parameters take effect after reboot and are not verified now", iface)
+	}
+	if len(pending) == 0 {
+		a.logf("all desired interface sysctl parameters exist at runtime; they still apply from %s at boot", sysctlFile)
+	}
+	retired := 0
+	for key, old := range tx.Old.Entries {
+		if _, exists := tx.Next.Entries[key]; exists {
+			continue
+		}
+		if old.OriginalRuntime != "" {
+			retired++
+		}
+	}
+	if retired > 0 {
+		a.logf("warning: %d retired sysctl parameter(s) keep their current runtime value until reboot; the persisted file already carries their original lines", retired)
+	}
+	if err := a.writeNetworkState(sysctlOwnershipFile, tx.Next); err != nil {
+		return err
+	}
+	return os.Remove(a.targetPath(sysctlTransactionFile))
+}
+
+func uniqueSortedStrings(values []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
 }

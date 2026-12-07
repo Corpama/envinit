@@ -2,6 +2,8 @@ package spec
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,18 +35,104 @@ type Bundle struct {
 }
 
 // ApplyTimeouts bounds how long a single command inside each apply stage may run
-// before envinit terminates it. Values are in seconds; 0 means no timeout, which
-// is the default for long vendor operations (ofed/xre/xdr/firmware) and the
-// user-controlled post stage. DefaultSeconds applies to any stage not listed in
+// before envinit terminates it. Values are in seconds:
+//
+//	0  no limit (the default for long vendor operations and the post stage)
+//	-  use the built-in default for that entry
+//
+// Any other value must be a positive number of seconds not above
+// maxApplyTimeoutSeconds. DefaultSeconds applies to any stage not listed in
 // Stages.
 type ApplyTimeouts struct {
 	DefaultSeconds int            `json:"default_seconds"`
 	Stages         map[string]int `json:"stages,omitempty"`
+	// defaultPresent records that the bundle wrote default_seconds explicitly,
+	// so an explicit 0 (no limit) is not replaced by the built-in default.
+	defaultPresent bool
+}
+
+const maxApplyTimeoutSeconds = 86400
+
+// UnmarshalJSON accepts an integer number of seconds, or the string "-" to keep
+// the built-in default. Unknown fields are rejected like the rest of the bundle.
+func (t *ApplyTimeouts) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("apply_timeouts must be an object: %w", err)
+	}
+	for key := range raw {
+		if key != "default_seconds" && key != "stages" {
+			return fmt.Errorf("apply_timeouts contains unknown field %q", key)
+		}
+	}
+	if value, ok := raw["default_seconds"]; ok {
+		seconds, useDefault, err := parseTimeoutValue("apply_timeouts.default_seconds", value)
+		if err != nil {
+			return err
+		}
+		if !useDefault {
+			t.DefaultSeconds = seconds
+			t.defaultPresent = true
+		}
+	}
+	if value, ok := raw["stages"]; ok {
+		var stages map[string]json.RawMessage
+		if err := json.Unmarshal(value, &stages); err != nil {
+			return fmt.Errorf("apply_timeouts.stages must be an object: %w", err)
+		}
+		if t.Stages == nil {
+			t.Stages = map[string]int{}
+		}
+		for stage, raw := range stages {
+			seconds, useDefault, err := parseTimeoutValue("apply_timeouts.stages."+stage, raw)
+			if err != nil {
+				return err
+			}
+			if useDefault {
+				delete(t.Stages, stage)
+				continue
+			}
+			t.Stages[stage] = seconds
+		}
+	}
+	return nil
+}
+
+// MarshalJSON omits default_seconds when the bundle never set it, so a saved
+// bundle keeps using the built-in default of newer releases.
+func (t ApplyTimeouts) MarshalJSON() ([]byte, error) {
+	out := struct {
+		DefaultSeconds *int           `json:"default_seconds,omitempty"`
+		Stages         map[string]int `json:"stages,omitempty"`
+	}{Stages: t.Stages}
+	if t.defaultPresent || t.DefaultSeconds != 0 {
+		value := t.DefaultSeconds
+		out.DefaultSeconds = &value
+	}
+	return json.Marshal(out)
+}
+
+func parseTimeoutValue(label string, raw json.RawMessage) (int, bool, error) {
+	if strings.TrimSpace(string(raw)) == `"-"` {
+		return 0, true, nil
+	}
+	var seconds int
+	if err := json.Unmarshal(raw, &seconds); err != nil {
+		return 0, false, fmt.Errorf("%s must be an integer number of seconds, 0 for no limit, or \"-\" for the built-in default", label)
+	}
+	if seconds < 0 {
+		return 0, false, fmt.Errorf("%s must not be negative; use 0 for no limit or \"-\" for the built-in default", label)
+	}
+	if seconds > maxApplyTimeoutSeconds {
+		return 0, false, fmt.Errorf("%s must not exceed %d seconds", label, maxApplyTimeoutSeconds)
+	}
+	return seconds, false, nil
 }
 
 // applyTimeoutStages enumerates every stage that carries an explicit default so
 // ApplyDefaults can prefill a complete, self-documenting table.
 var applyTimeoutStageDefaults = map[string]int{
+	"hostname":  60,
 	"software":  360,
 	"ofed":      0,
 	"network":   360,
@@ -64,7 +152,7 @@ const defaultApplyStageTimeoutSeconds = 360
 // applyDefaults prefills a complete stage table so a delivered bundle documents
 // every adjustable timeout. Explicitly provided values are preserved.
 func (t *ApplyTimeouts) applyDefaults() {
-	if t.DefaultSeconds == 0 {
+	if !t.defaultPresent && t.DefaultSeconds == 0 {
 		t.DefaultSeconds = defaultApplyStageTimeoutSeconds
 	}
 	if t.Stages == nil {
@@ -90,12 +178,18 @@ func (t ApplyTimeouts) validate() error {
 	if t.DefaultSeconds < 0 {
 		return fmt.Errorf("apply_timeouts.default_seconds must not be negative")
 	}
+	if t.DefaultSeconds > maxApplyTimeoutSeconds {
+		return fmt.Errorf("apply_timeouts.default_seconds must not exceed %d seconds", maxApplyTimeoutSeconds)
+	}
 	for stage, seconds := range t.Stages {
 		if _, ok := applyTimeoutStageDefaults[stage]; !ok {
 			return fmt.Errorf("apply_timeouts.stages contains unknown stage %q", stage)
 		}
 		if seconds < 0 {
 			return fmt.Errorf("apply_timeouts.stages.%s must not be negative", stage)
+		}
+		if seconds > maxApplyTimeoutSeconds {
+			return fmt.Errorf("apply_timeouts.stages.%s must not exceed %d seconds", stage, maxApplyTimeoutSeconds)
 		}
 	}
 	return nil
@@ -127,6 +221,40 @@ type Defaults struct {
 	DisableExistingAptSources  bool                   `json:"disable_existing_apt_sources"`
 	DisableExistingRepos       bool                   `json:"disable_existing_repos"`
 	RDMAInterfaces             []RDMAInterfaceDefault `json:"rdma_interfaces"`
+	// NetworkRollbackSeconds bounds how long the automatic network rollback
+	// waits before restoring the pre-change configuration. Zero means "use the
+	// default".
+	NetworkRollbackSeconds *int `json:"network_rollback_seconds,omitempty"`
+	// NetworkWorkerTimeoutSeconds bounds how long the foreground waits for the
+	// detached network worker. Zero means "use the default".
+	NetworkWorkerTimeoutSeconds *int `json:"network_worker_timeout_seconds,omitempty"`
+}
+
+const (
+	defaultNetworkRollbackSeconds = 300
+	minNetworkRollbackSeconds     = 30
+	maxNetworkRollbackSeconds     = 3600
+
+	defaultNetworkWorkerTimeoutSeconds = 1800
+	minNetworkWorkerTimeoutSeconds     = 60
+	maxNetworkWorkerTimeoutSeconds     = 7200
+)
+
+// EffectiveNetworkRollbackSeconds returns the configured automatic rollback delay.
+func (d Defaults) EffectiveNetworkRollbackSeconds() int {
+	if d.NetworkRollbackSeconds == nil {
+		return defaultNetworkRollbackSeconds
+	}
+	return *d.NetworkRollbackSeconds
+}
+
+// EffectiveNetworkWorkerTimeoutSeconds returns how long the foreground waits
+// for the detached network worker before giving up.
+func (d Defaults) EffectiveNetworkWorkerTimeoutSeconds() int {
+	if d.NetworkWorkerTimeoutSeconds == nil {
+		return defaultNetworkWorkerTimeoutSeconds
+	}
+	return *d.NetworkWorkerTimeoutSeconds
 }
 
 type RDMAGatewayProbeConfig struct {
@@ -222,6 +350,10 @@ type CheckConfig struct {
 	RDMAPing  CheckRDMAPingConfig  `json:"rdma_ping"`
 	SSH       CheckSSHConfig       `json:"ssh"`
 	XCCL      CheckXCCLConfig      `json:"xccl"`
+	// CounterWhitelist extends or overrides the builtin NIC/RDMA counter
+	// classification. It is edited by hand in bundle.json; the configuration
+	// tool has no entry for it but preserves it when saving.
+	CounterWhitelist CheckCounterWhitelist `json:"counter_whitelist,omitempty"`
 }
 
 type CheckBandwidthConfig struct {
@@ -398,8 +530,10 @@ type CheckSSHConfig struct {
 // same options are passed to both ssh (lowercase -p) and scp (uppercase -P),
 // so a bare port flag cannot work for both at once.
 func (c CheckSSHConfig) validate() error {
+	// 0 is accepted and means "keep the ssh default port", so the message has to
+	// describe the range that is actually validated.
 	if c.Port < 0 || c.Port > 65535 {
-		return fmt.Errorf("check.ssh.port must be between 1 and 65535, got %d", c.Port)
+		return fmt.Errorf("check.ssh.port must be between 0 and 65535 (0 keeps the ssh default port), got %d", c.Port)
 	}
 	for _, option := range c.Options {
 		if isBarePortFlag(option) {
@@ -426,7 +560,7 @@ func (c *CheckConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	allowed := map[string]bool{
-		"bandwidth": true, "rdma_ping": true, "ssh": true, "xccl": true,
+		"bandwidth": true, "rdma_ping": true, "ssh": true, "xccl": true, "counter_whitelist": true,
 		"duration": true, "run_by_duration": true, "gid_index": true, "iterations": true, "bandwidth_qps": true,
 		"message_size": true, "report_gbits": true, "mmap_device": true, "min_gbits": true,
 		"parallel": true, "base_port": true, "rdma_groups": true,
@@ -477,6 +611,11 @@ func (c *CheckConfig) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		if err := decodeStrictJSON(encoded, group.target); err != nil {
+			return err
+		}
+	}
+	if value, ok := raw["counter_whitelist"]; ok {
+		if err := decodeStrictJSON(value, &decoded.CounterWhitelist); err != nil {
 			return err
 		}
 	}
@@ -541,6 +680,13 @@ type PostTask struct {
 	Path         string `json:"path,omitempty"`
 	Command      string `json:"command,omitempty"`
 	Mode         string `json:"mode,omitempty"`
+	// AlwaysRun keeps a cmd task out of the recorded-operation mechanism so it
+	// runs on every apply. It defaults to false, which means "skip after a
+	// successful run, rerun after a failure".
+	AlwaysRun bool `json:"always_run,omitempty"`
+	// AllowDangerous must be set explicitly on rm and mv tasks; without it the
+	// task is refused during validation and again before execution.
+	AllowDangerous bool `json:"allow_dangerous,omitempty"`
 }
 
 type PostPowerAction struct {
@@ -806,12 +952,54 @@ func (b Bundle) Validate() error {
 			return fmt.Errorf("stage_checks.%s must not be empty", key)
 		}
 	}
+	if err := b.validatePostTaskIdentities(); err != nil {
+		return err
+	}
+	for idx, task := range b.PostTasks {
+		if err := ValidatePostTaskSafety(idx, task); err != nil {
+			return err
+		}
+	}
+	if err := b.Check.CounterWhitelist.Validate(); err != nil {
+		return err
+	}
+	if seconds := b.Defaults.EffectiveNetworkRollbackSeconds(); seconds < minNetworkRollbackSeconds || seconds > maxNetworkRollbackSeconds {
+		return fmt.Errorf("defaults.network_rollback_seconds must be between %d and %d", minNetworkRollbackSeconds, maxNetworkRollbackSeconds)
+	}
+	if seconds := b.Defaults.EffectiveNetworkWorkerTimeoutSeconds(); seconds < minNetworkWorkerTimeoutSeconds || seconds > maxNetworkWorkerTimeoutSeconds {
+		return fmt.Errorf("defaults.network_worker_timeout_seconds must be between %d and %d", minNetworkWorkerTimeoutSeconds, maxNetworkWorkerTimeoutSeconds)
+	}
 	switch normalizeRDMAMode(b.Defaults.RDMAMode) {
 	case RDMAModeFull, RDMAModeNamesOnly, RDMAModeOff:
 		return nil
 	default:
 		return fmt.Errorf("defaults.rdma_mode %q is not supported; use full, names_only, or off", b.Defaults.RDMAMode)
 	}
+}
+
+// validatePostTaskIdentities keeps recorded cmd tasks distinguishable. The
+// record identity is the task name, or a digest of the command when unnamed,
+// so two tasks sharing an identity would silently share one record.
+func (b Bundle) validatePostTaskIdentities() error {
+	seen := map[string]int{}
+	for idx, task := range b.PostTasks {
+		if strings.TrimSpace(strings.ToLower(task.Type)) != "cmd" {
+			continue
+		}
+		identity := strings.TrimSpace(task.Name)
+		if identity == "" {
+			sum := sha256.Sum256([]byte(strings.TrimSpace(task.Command)))
+			identity = "digest:" + hex.EncodeToString(sum[:])[:12]
+		}
+		if previous, exists := seen[identity]; exists {
+			if strings.TrimSpace(task.Name) != "" {
+				return fmt.Errorf("post_tasks[%d].name %q duplicates post_tasks[%d]; recorded cmd tasks need unique names", idx, task.Name, previous)
+			}
+			return fmt.Errorf("post_tasks[%d] repeats the same command as post_tasks[%d] without a name; give them distinct names", idx, previous)
+		}
+		seen[identity] = idx
+	}
+	return nil
 }
 
 func pathsOverlap(left, right string) bool {
@@ -946,8 +1134,12 @@ func (b Bundle) ConfigureManagementNetwork() bool {
 	return firstConfiguredBool(true, b.Defaults.ConfigureManagementNetwork)
 }
 
+// ApplyNetworkImmediately defaults to false: switching a remote machine's
+// network during an apply can cut the operator's own session, so the network
+// files are written and the change takes effect on the next boot unless the
+// bundle explicitly opts in.
 func (b Bundle) ApplyNetworkImmediately() bool {
-	return firstConfiguredBool(true, b.Defaults.ApplyNetworkImmediately)
+	return firstConfiguredBool(false, b.Defaults.ApplyNetworkImmediately)
 }
 
 func (b Bundle) BackupExistingNetplan() bool {

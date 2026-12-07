@@ -53,6 +53,7 @@ func (b *Bundle) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(value, &platforms); err != nil {
 			return err
 		}
+		platformOwner := map[string]string{}
 		for _, platform := range []string{"ubuntu", "redhat", "kylin"} {
 			keys := make([]string, 0, len(platforms[platform]))
 			for key := range platforms[platform] {
@@ -66,6 +67,12 @@ func (b *Bundle) UnmarshalJSON(data []byte) error {
 				if current, ok := defaults[key]; ok && !equalJSON(current, value) {
 					return fmt.Errorf("conflicting defaults.%s and %s", key, old)
 				}
+				// Two platforms declaring different values for the same setting is
+				// a planning mistake; the last one must not silently win.
+				if previous, ok := platformOwner[key]; ok && !equalJSON(platforms[previous][key], value) {
+					return fmt.Errorf("conflicting platform_options.%s.%s and platform_options.%s.%s; move the shared value to defaults.%s", previous, key, platform, key, key)
+				}
+				platformOwner[key] = platform
 				defaults[key] = value
 			}
 		}
@@ -81,7 +88,7 @@ func (b *Bundle) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		for key := range check {
-			if key != "bandwidth" && key != "rdma_ping" && key != "ssh" && key != "xccl" {
+			if key != "bandwidth" && key != "rdma_ping" && key != "ssh" && key != "xccl" && key != "counter_whitelist" {
 				warn("check."+key, "nested check configuration")
 			}
 		}

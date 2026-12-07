@@ -733,8 +733,11 @@ func (m *checkWizardModel) applyEditedValue() error {
 		m.bundle.Check.Bandwidth.GIDIndexSet = true
 	case "bw_port":
 		n, err := positive("bandwidth base port", false)
-		if err != nil || n > 65535 {
-			return fmt.Errorf("bandwidth base port must be between 1 and 65535")
+		if err != nil {
+			return err
+		}
+		if n > 65535 {
+			return fmt.Errorf("bandwidth base port must be between 1 and 65535, got %d", n)
 		}
 		m.bundle.Check.Bandwidth.BasePort = n
 	case "bw_min_gbits":

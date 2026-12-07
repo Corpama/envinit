@@ -172,7 +172,36 @@ func runCommandStreaming(cfg spec.CheckConfig, target Target, remoteCommand stri
 	return runCommandStreamingContext(context.Background(), cfg, target, remoteCommand, liveStdout, liveStderr)
 }
 
+// defaultRemoteCommandTimeout bounds a single remote command. It is independent
+// of the whole-check context: a hung driver or a black-holed connection fails
+// only the item that issued the command instead of stalling the run forever.
+const defaultRemoteCommandTimeout = 10 * time.Minute
+
+// shortCommandTimeout bounds best-effort side work (log collection, cleanup
+// probes) that must never hold up a measurement.
+const shortCommandTimeout = 30 * time.Second
+
+func (o Options) remoteCommandTimeout() time.Duration {
+	if o.RemoteCommandTimeout > 0 {
+		return o.RemoteCommandTimeout
+	}
+	return defaultRemoteCommandTimeout
+}
+
 func runCheckCommand(opts Options, target Target, remoteCommand string) (string, error) {
+	return runCheckCommandWithTimeout(opts, target, remoteCommand, opts.remoteCommandTimeout())
+}
+
+// runCheckCommandWithTimeout runs one remote command under its own deadline.
+// The deadline only fails this command; the surrounding check keeps running.
+func runCheckCommandWithTimeout(opts Options, target Target, remoteCommand string, timeout time.Duration) (string, error) {
+	return runCheckCommandContext(checkContext(opts), opts, target, remoteCommand, timeout)
+}
+
+// runCheckCommandContext runs one remote command under an explicit context plus
+// an independent timeout. Callers that must still clean up after the check was
+// canceled pass a detached context.
+func runCheckCommandContext(ctx context.Context, opts Options, target Target, remoteCommand string, timeout time.Duration) (string, error) {
 	if err := checkCancellationError(opts); err != nil {
 		return "", err
 	}
@@ -183,19 +212,63 @@ func runCheckCommand(opts Options, target Target, remoteCommand string) (string,
 		}
 		return output, err
 	}
-	output, err := runCommandStreamingContext(checkContext(opts), opts.Bundle.Check, target, remoteCommand, nil, nil)
-	if checkContext(opts).Err() != nil {
+	cmdCtx := ctx
+	cancel := func() {}
+	if timeout > 0 {
+		cmdCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	defer cancel()
+	output, err := runCommandStreamingContext(cmdCtx, opts.Bundle.Check, target, remoteCommand, nil, nil)
+	if err != nil && cmdCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		return output, fmt.Errorf("remote command on %s exceeded %s and was aborted: %w", target.Name, timeout, err)
+	}
+	if ctx.Err() != nil {
 		return output, checkCancellationError(opts)
 	}
 	return output, err
 }
 
 func runCheckCommandStreaming(opts Options, target Target, remoteCommand string, liveStdout, liveStderr io.Writer) (string, error) {
-	output, err := runCommandStreamingContext(checkContext(opts), opts.Bundle.Check, target, remoteCommand, liveStdout, liveStderr)
-	if checkContext(opts).Err() != nil {
+	return runCheckCommandStreamingWithTimeout(opts, target, remoteCommand, liveStdout, liveStderr, opts.remoteCommandTimeout())
+}
+
+func runCheckCommandStreamingWithTimeout(opts Options, target Target, remoteCommand string, liveStdout, liveStderr io.Writer, timeout time.Duration) (string, error) {
+	ctx := checkContext(opts)
+	cmdCtx := ctx
+	cancel := func() {}
+	if timeout > 0 {
+		cmdCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	defer cancel()
+	output, err := runCommandStreamingContext(cmdCtx, opts.Bundle.Check, target, remoteCommand, liveStdout, liveStderr)
+	if err != nil && cmdCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		return output, fmt.Errorf("remote command on %s exceeded %s and was aborted: %w", target.Name, timeout, err)
+	}
+	if ctx.Err() != nil {
 		return output, checkCancellationError(opts)
 	}
 	return output, err
+}
+
+// runCleanupCommand runs best-effort cleanup on a detached context, so it still
+// runs after the check was canceled, and under its own short deadline.
+func runCleanupCommand(opts Options, target Target, command string, timeout time.Duration) (string, error) {
+	ctx, cancel := detachedContext(opts, timeout)
+	defer cancel()
+	if opts.CommandRunner != nil {
+		return opts.CommandRunner(opts.Bundle.Check, target, command)
+	}
+	return runCommandStreamingContext(ctx, opts.Bundle.Check, target, command, nil, nil)
+}
+
+// detachedContext keeps cleanup work alive after the check itself was canceled,
+// while still bounding it with its own deadline.
+func detachedContext(opts Options, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := context.WithoutCancel(checkContext(opts))
+	if timeout <= 0 {
+		return context.WithCancel(base)
+	}
+	return context.WithTimeout(base, timeout)
 }
 
 func runCommandStreamingContext(ctx context.Context, cfg spec.CheckConfig, target Target, remoteCommand string, liveStdout, liveStderr io.Writer) (string, error) {
@@ -273,7 +346,7 @@ func copyLocalFile(source, target string) error {
 		return fmt.Errorf("open local check artifact %s: %w", source, err)
 	}
 	defer input.Close()
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return fmt.Errorf("create local check artifact directory: %w", err)
 	}
 	output, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -290,10 +363,6 @@ func copyLocalFile(source, target string) error {
 	return nil
 }
 
-func runSCPOnce(cfg spec.CheckConfig, target Target, localPath, remotePath string) error {
-	return runSCPOnceContext(context.Background(), cfg, target, localPath, remotePath)
-}
-
 func runSCPOnceContext(ctx context.Context, cfg spec.CheckConfig, target Target, localPath, remotePath string) error {
 	args := sshControlOptions(cfg)
 	destination := targetControlAddress(target)
@@ -308,14 +377,6 @@ func runSCPOnceContext(ctx context.Context, cfg spec.CheckConfig, target Target,
 		return fmt.Errorf("scp to %s: %w\n%s", destination, err, stderr.String())
 	}
 	return nil
-}
-
-func runSSHCommandOnce(cfg spec.CheckConfig, target Target, remoteCommand string) (string, error) {
-	return runSSHCommandOnceStreaming(cfg, target, remoteCommand, nil, nil)
-}
-
-func runSSHCommandOnceStreaming(cfg spec.CheckConfig, target Target, remoteCommand string, liveStdout, liveStderr io.Writer) (string, error) {
-	return runSSHCommandOnceStreamingContext(context.Background(), cfg, target, remoteCommand, liveStdout, liveStderr)
 }
 
 func runSSHCommandOnceStreamingContext(ctx context.Context, cfg spec.CheckConfig, target Target, remoteCommand string, liveStdout, liveStderr io.Writer) (string, error) {
@@ -336,6 +397,9 @@ func runSSHCommandOnceStreamingContext(ctx context.Context, cfg spec.CheckConfig
 }
 
 var errCheckCanceled = errors.New("check canceled by user")
+
+// ErrCanceled lets the CLI map a user abort onto its own exit code.
+var ErrCanceled = errCheckCanceled
 
 func checkContext(opts Options) context.Context {
 	if opts.Context != nil {

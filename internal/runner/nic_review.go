@@ -73,7 +73,7 @@ func runNICBindingReview(tty *os.File, review *nicBindingReview) ([]interfaceBin
 		return nil, errors.New("NIC binding review returned unexpected model")
 	}
 	if model.aborted {
-		return nil, errors.New("NIC binding review aborted")
+		return nil, fmt.Errorf("%w: NIC binding review aborted", ErrUserCanceled)
 	}
 	if review.RetryProbe {
 		return nil, errRetryNICProbe
@@ -496,114 +496,6 @@ func terminalColumns(tty io.Writer) int {
 		}
 	}
 	return 100
-}
-
-func withRawTerminal(tty *os.File, fn func() error) error {
-	stateCmd := exec.Command("stty", "-g")
-	stateCmd.Stdin = tty
-	var stateOut bytes.Buffer
-	stateCmd.Stdout = &stateOut
-	if err := stateCmd.Run(); err != nil {
-		return fmt.Errorf("read terminal state: %w", err)
-	}
-	state := strings.TrimSpace(stateOut.String())
-	rawCmd := exec.Command("stty", "raw", "-echo")
-	rawCmd.Stdin = tty
-	if err := rawCmd.Run(); err != nil {
-		return fmt.Errorf("enable raw terminal mode: %w", err)
-	}
-	defer func() {
-		restoreCmd := exec.Command("stty", state)
-		restoreCmd.Stdin = tty
-		_ = restoreCmd.Run()
-	}()
-	return fn()
-}
-
-func readReviewKey(tty *os.File) (string, error) {
-	buf := make([]byte, 3)
-	n, err := tty.Read(buf[:1])
-	if err != nil {
-		return "", err
-	}
-	if n == 0 {
-		return "", nil
-	}
-	switch buf[0] {
-	case ' ':
-		return "toggle", nil
-	case '\r', '\n':
-		return "accept", nil
-	case 'q', 'Q':
-		return "abort", nil
-	case 'r', 'R':
-		return "reset", nil
-	case 'p', 'P':
-		return "blink", nil
-	case 'n', 'N':
-		return "nic", nil
-	case 'k', 'K':
-		return "up", nil
-	case 'j', 'J':
-		return "down", nil
-	case 'h', 'H':
-		return "left", nil
-	case 'l', 'L':
-		return "right", nil
-	case 0x03:
-		return "abort", nil
-	case 0x1b:
-		restore, err := setTerminalReadTimeout(tty)
-		if err != nil {
-			return "", err
-		}
-		defer restore()
-		n, err := tty.Read(buf[1:2])
-		if err != nil {
-			return "", err
-		}
-		if n == 0 {
-			return "cancel", nil
-		}
-		if buf[1] != '[' {
-			return "cancel", nil
-		}
-		n, err = tty.Read(buf[2:3])
-		if err != nil {
-			return "", err
-		}
-		if n == 0 {
-			return "cancel", nil
-		}
-		switch buf[2] {
-		case 'A':
-			return "up", nil
-		case 'B':
-			return "down", nil
-		case 'C':
-			return "right", nil
-		case 'D':
-			return "left", nil
-		}
-	}
-	return "", nil
-}
-
-func setTerminalReadTimeout(tty *os.File) (func(), error) {
-	timeoutCmd := exec.Command("stty", "min", "0", "time", "1")
-	timeoutCmd.Stdin = tty
-	if err := timeoutCmd.Run(); err != nil {
-		return nil, fmt.Errorf("set terminal escape timeout: %w", err)
-	}
-	return func() {
-		restoreCmd := exec.Command("stty", "min", "1", "time", "0")
-		restoreCmd.Stdin = tty
-		_ = restoreCmd.Run()
-	}, nil
-}
-
-func renderNICBindingAccepted(tty io.Writer) {
-	fmt.Fprint(tty, "\033[2J\033[H")
 }
 
 func fitText(value string, width int) string {

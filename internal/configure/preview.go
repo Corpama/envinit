@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -39,13 +40,48 @@ func Diff(name string, before, after []byte, isJSON bool) string {
 		prefix string
 		data   []byte
 	}{{"-", before}, {"+", after}} {
+		// Blank lines are part of the content: an empty inventory row or a blank
+		// separator in a template must stay visible in the preview.
 		for _, line := range strings.Split(strings.TrimSuffix(string(side.data), "\n"), "\n") {
-			if line != "" {
-				fmt.Fprintln(&out, side.prefix+line)
-			}
+			fmt.Fprintln(&out, side.prefix+line)
 		}
 	}
 	return out.String()
+}
+
+// secretFieldNames lists the field names whose whole value is hidden in a
+// preview. Name matching alone is not enough, so string values are also scanned
+// for credential shapes.
+var secretFieldNames = []string{
+	"password", "passwd", "secret", "token", "api_key", "apikey",
+	"private_key", "privatekey", "credential", "passphrase",
+	"environment", "options", "command",
+}
+
+var (
+	privateKeyValue = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
+	publicKeyValue  = regexp.MustCompile(`(?m)^\s*(?:ssh-rsa|ssh-dss|ssh-ed25519|ecdsa-sha2-nistp[0-9]+)\s+[A-Za-z0-9+/=]+.*$`)
+	secretAssign    = regexp.MustCompile(`(?i)(\b[a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|passphrase)[a-z0-9_.-]*\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)`)
+)
+
+// redactSecretText hides credential shapes inside a free-form string value.
+func redactSecretText(text string) string {
+	if text == "" {
+		return text
+	}
+	text = privateKeyValue.ReplaceAllString(text, "[redacted private key]")
+	text = publicKeyValue.ReplaceAllString(text, "[redacted public key]")
+	return secretAssign.ReplaceAllString(text, "${1}[redacted]")
+}
+
+func isSecretFieldName(key string) bool {
+	lower := strings.ToLower(key)
+	for _, name := range secretFieldNames {
+		if strings.Contains(lower, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func redactJSON(data []byte) []byte {
@@ -61,15 +97,22 @@ func redactJSON(data []byte) []byte {
 		switch v := v.(type) {
 		case map[string]any:
 			for key, item := range v {
-				lower := strings.ToLower(key)
-				if strings.Contains(lower, "password") || strings.Contains(lower, "secret") || strings.Contains(lower, "token") || lower == "environment" || lower == "options" || lower == "command" {
+				if isSecretFieldName(key) {
 					v[key] = "[redacted]"
-				} else {
-					walk(item)
+					continue
 				}
+				if text, ok := item.(string); ok {
+					v[key] = redactSecretText(text)
+					continue
+				}
+				walk(item)
 			}
 		case []any:
-			for _, item := range v {
+			for index, item := range v {
+				if text, ok := item.(string); ok {
+					v[index] = redactSecretText(text)
+					continue
+				}
 				walk(item)
 			}
 		}

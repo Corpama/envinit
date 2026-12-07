@@ -98,8 +98,8 @@ func TestInventoryRDMAInterfacesOverrideLongerBundleDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve groups: %v", err)
 	}
-	if len(groups["node1"]) != 2 {
-		t.Fatalf("expected 2 bandwidth groups, got %#v", groups["node1"])
+	if len(groups[targetKey(Target{Name: "node1"})]) != 2 {
+		t.Fatalf("expected 2 bandwidth groups, got %#v", groups)
 	}
 
 	source := Target{Name: "node1", RDMA: []spec.RDMARecord{{Name: "ens1", IP: "10.1.1.1"}, {Name: "ens2", IP: "10.1.2.1"}}}
@@ -299,10 +299,15 @@ func TestIBWriteBWArgsVerbsUsesDurationGIDAndNoRDMACM(t *testing.T) {
 		ReportGBits:   true,
 	}, spec.CheckRDMAGroup{IBDevice: "mlx5_2"}, "", "192.168.32.11", 18520, BandwidthModeVerbs)
 	got := shellJoin(args)
-	for _, want := range []string{"'-D' '10'", "'-f' '2'", "'-N'", "'-d' 'mlx5_2'", "'-i' '1'", "'-x' '3'", "'-q' '4'", "'-s' '1048576'", "'192.168.32.11'"} {
+	for _, want := range []string{"'-D' '10'", "'-N'", "'-d' 'mlx5_2'", "'-i' '1'", "'-x' '3'", "'-q' '4'", "'-s' '1048576'", "'192.168.32.11'"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected %s in Verbs command:\n%s", want, got)
 		}
+	}
+	// The fixed margin argument is gone: perftest requires duration > 2*margin,
+	// so it made every short duration fail.
+	if strings.Contains(got, "'-f'") {
+		t.Fatalf("Verbs duration command must not pass a fixed margin:\n%s", got)
 	}
 	if strings.Contains(got, "'-R'") || strings.Contains(got, "'-n'") {
 		t.Fatalf("Verbs duration command must not use RDMA-CM or iteration mode:\n%s", got)
@@ -640,8 +645,8 @@ func TestResolveStreamGroupsUsesPerTargetIBDevices(t *testing.T) {
 	server := Target{Name: "node-a", Address: "10.0.0.1"}
 	client := Target{Name: "node-b", Address: "10.0.0.2"}
 	groups := resolvedRDMAGroups{
-		"node-a": {{IBDevice: "mlx5_2"}},
-		"node-b": {{IBDevice: "mlx5_1"}},
+		targetKey(server): {{IBDevice: "mlx5_2"}},
+		targetKey(client): {{IBDevice: "mlx5_1"}},
 	}
 	got := resolveStreamGroups(groups, server, client, stream)
 	if got.ServerGroup.IBDevice != "mlx5_2" {
@@ -838,6 +843,56 @@ func TestResolveRDMAPingPayloadsUsesLowestEndpointMTU(t *testing.T) {
 	}
 }
 
+func TestResolveRDMAPingPayloadsUsesAddressFamilyOverhead(t *testing.T) {
+	items := []rdmaPingItem{
+		{SourceName: "ens1", DestinationName: "ens2", DestinationIP: "10.0.1.2"},
+		{SourceName: "ens1", DestinationName: "ens2", DestinationIP: "fd00::2"},
+	}
+	opts := Options{
+		Bundle: spec.Bundle{},
+		CommandRunner: func(_ spec.CheckConfig, _ Target, _ string) (string, error) {
+			return "4200\n", nil
+		},
+	}
+	if err := resolveRDMAPingPayloads(opts, Target{Name: "source"}, Target{Name: "destination"}, items); err != nil {
+		t.Fatalf("resolve payload: %v", err)
+	}
+	if items[0].PayloadSize != 4172 {
+		t.Fatalf("IPv4 payload = %d, want 4172", items[0].PayloadSize)
+	}
+	if items[1].PayloadSize != 4152 {
+		t.Fatalf("IPv6 payload = %d, want 4152", items[1].PayloadSize)
+	}
+}
+
+func TestRDMAPingCommandForcesEnglishLocale(t *testing.T) {
+	command := rdmaPingCommand(rdmaPingArgs(spec.CheckConfig{}, rdmaPingItem{SourceName: "ens1", DestinationIP: "10.0.1.2"}))
+	if !strings.HasPrefix(command, "LC_ALL=C LANG=C ") || !strings.Contains(command, "'ping'") {
+		t.Fatalf("ping must run under a C locale:\n%s", command)
+	}
+}
+
+func TestPingReportsNoLossReadsPercentage(t *testing.T) {
+	for _, output := range []string{
+		"3 packets transmitted, 3 received, 0% packet loss, time 2003ms",
+		"3 packets transmitted, 3 received, 0.0% packet loss",
+	} {
+		if !pingReportsNoLoss(output) {
+			t.Fatalf("expected no loss for %q", output)
+		}
+	}
+	for _, output := range []string{
+		"3 packets transmitted, 0 received, 100% packet loss",
+		"3 packets transmitted, 3 received, 12% packet loss",
+		"ping: sendmsg: Network is unreachable",
+		"",
+	} {
+		if pingReportsNoLoss(output) {
+			t.Fatalf("expected a failure for %q", output)
+		}
+	}
+}
+
 func TestResolveRDMAPingPayloadsRejectsInvalidMTU(t *testing.T) {
 	items := []rdmaPingItem{{SourceName: "ens1", DestinationName: "ens2"}}
 	err := resolveRDMAPingPayloads(Options{
@@ -911,39 +966,61 @@ func TestWarnHostnameMismatchesIsNonBlocking(t *testing.T) {
 func TestParseNICCounterOutput(t *testing.T) {
 	got := parseNICCounterOutput(`
 __envinit_iface=ens11np0
+__envinit_driver=ens11np0:mlx5_core
 driver: mlx5_core
 bus-info: 0000:11:00.0
 ens11np0             UP             10:70:fd:00:00:11 <BROADCAST,MULTICAST,UP,LOWER_UP>
      rx_prio5_pause_duration: 10
      tx_prio5_pause_duration: 20
      rx_crc_errors_phy: 0
+__envinit_fec=ens11np0
+FEC parameters for ens11np0:
+Supported FEC modes: RS
+Active FEC mode: RS
+Statistics:
+  corrected_blocks: 12
+  uncorrectable_blocks: 0
+  corrected_bits: 34
 __envinit_iface=ens13np0
 driver: mlx5_core
      roce_adp_retrans: 3
 `)
-	if got["ens11np0"]["rx_prio5_pause_duration"] != 10 {
-		t.Fatalf("unexpected pause counter: %#v", got)
+	if got.Interfaces["ens11np0"]["rx_prio5_pause_duration"] != 10 {
+		t.Fatalf("unexpected pause counter: %#v", got.Interfaces)
 	}
-	if got["ens11np0"]["tx_prio5_pause_duration"] != 20 {
-		t.Fatalf("unexpected tx pause counter: %#v", got)
+	if got.Interfaces["ens11np0"]["tx_prio5_pause_duration"] != 20 {
+		t.Fatalf("unexpected tx pause counter: %#v", got.Interfaces)
 	}
-	if got["ens13np0"]["roce_adp_retrans"] != 3 {
-		t.Fatalf("unexpected retrans counter: %#v", got)
+	if got.Interfaces["ens13np0"]["roce_adp_retrans"] != 3 {
+		t.Fatalf("unexpected retrans counter: %#v", got.Interfaces)
+	}
+	if got.Drivers["ens11np0"] != "mlx5_core" {
+		t.Fatalf("driver was not captured: %#v", got.Drivers)
+	}
+	if got.FEC["ens11np0"]["corrected_blocks"] != 12 || got.FEC["ens11np0"]["corrected_bits"] != 34 {
+		t.Fatalf("FEC statistics were not parsed: %#v", got.FEC)
+	}
+	if _, ok := got.FEC["ens11np0"]["uncorrectable_blocks"]; !ok {
+		t.Fatalf("uncorrectable_blocks was dropped: %#v", got.FEC)
+	}
+	if len(got.FEC["ens13np0"]) != 0 {
+		t.Fatalf("FEC statistics invented for an interface without them: %#v", got.FEC)
 	}
 }
 
-func TestCompareNICCounterSnapshotsFailsOnlyAbnormalDeltas(t *testing.T) {
+func TestCompareNICCounterSnapshotsWarnsOnWhitelistedDeltasAndNeverFails(t *testing.T) {
 	var output bytes.Buffer
 	target := Target{
 		Name: "node1",
 		RDMA: []spec.RDMARecord{{Name: "ens11np0"}},
 	}
 	opts := Options{
-		Bundle: spec.Bundle{},
-		Output: &output,
+		Bundle:   spec.Bundle{},
+		Output:   &output,
+		warnings: newCheckWarnings(),
 	}
 	before := map[string]nicCounterSnapshot{
-		"node1": {
+		targetKey(target): {
 			Interfaces: map[string]map[string]int64{
 				"ens11np0": {
 					"rx_prio5_pause_duration": 10,
@@ -951,12 +1028,13 @@ func TestCompareNICCounterSnapshotsFailsOnlyAbnormalDeltas(t *testing.T) {
 					"rx_discards_phy":         0,
 					"rx_prio3_buf_discard":    0,
 					"rx_err_lane_0_phy":       100,
+					"rx_packets":              1000,
 				},
 			},
 		},
 	}
 	after := map[string]nicCounterSnapshot{
-		"node1": {
+		targetKey(target): {
 			Interfaces: map[string]map[string]int64{
 				"ens11np0": {
 					"rx_prio5_pause_duration": 15,
@@ -964,52 +1042,130 @@ func TestCompareNICCounterSnapshotsFailsOnlyAbnormalDeltas(t *testing.T) {
 					"rx_discards_phy":         1,
 					"rx_prio3_buf_discard":    4,
 					"rx_err_lane_0_phy":       473,
+					"rx_packets":              2000,
 				},
 			},
 		},
 	}
 	failures := compareNICCounterSnapshots(opts, []Target{target}, before, after)
-	if len(failures) != 1 {
-		t.Fatalf("expected one abnormal failure, got %#v", failures)
+	if len(failures) != 0 {
+		t.Fatalf("counter deltas must never fail the check, got %#v", failures)
 	}
-	if !strings.Contains(failures[0], "detected 3 abnormal counter delta") {
-		t.Fatalf("expected summarized failure, got %#v", failures)
+	warnings := opts.warnings.list()
+	if len(warnings) != 4 {
+		t.Fatalf("expected three delta warnings and one FEC notice, got %#v", warnings)
+	}
+	if !strings.Contains(strings.Join(warnings, "\n"), "FEC statistics were not collected") {
+		t.Fatalf("missing FEC notice: %#v", warnings)
 	}
 	got := output.String()
 	for _, want := range []string{
 		"NIC counter delta summary:",
 		"STATUS",
 		"COUNTER",
-		"INFO",
 		"rx_prio5_pause_duration",
 		"+5",
 		"np_cnp_sent",
 		"rx_err_lane_0_phy",
 		"+373",
-		"\033[31mFAIL",
+		"\033[33mWARN",
+		"\033[32mPASS",
 		"rx_discards_phy",
 		"rx_prio3_buf_discard",
 		"+1",
 		"+4",
+		"unrecognized counter name(s) ignored",
+		"rx_packets",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected %q in output:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "rx_no_buffer: 0") {
-		t.Fatalf("did not expect zero counters in output:\n%s", got)
+}
+
+func TestCompareNICCounterSnapshotsFailsWhenNoDataWasCollected(t *testing.T) {
+	var output bytes.Buffer
+	target := Target{Name: "node1", RDMA: []spec.RDMARecord{{Name: "ens11np0"}}}
+	opts := Options{Bundle: spec.Bundle{}, Output: &output, warnings: newCheckWarnings()}
+	before := map[string]nicCounterSnapshot{targetKey(target): {Interfaces: map[string]map[string]int64{"ens11np0": {}}}}
+	after := map[string]nicCounterSnapshot{targetKey(target): {Interfaces: map[string]map[string]int64{"ens11np0": {}}}}
+	failures := compareNICCounterSnapshots(opts, []Target{target}, before, after)
+	if len(failures) != 1 || !strings.Contains(failures[0], "no counter data collected") {
+		t.Fatalf("missing counter data must fail, got %#v", failures)
 	}
 }
 
-func TestNICCounterClassificationTreatsFECcorrectedLanesAsInformational(t *testing.T) {
-	for _, name := range []string{"rx_err_lane_0_phy", "rx_err_lane_1_phy", "rx_err_lane_12_phy"} {
-		if isAbnormalNICCounter(name) {
-			t.Fatalf("%s is a FEC-corrected lane counter and must not be a hard failure", name)
+func TestCompareNICCounterSnapshotsFailsWhenSnapshotIsMissing(t *testing.T) {
+	var output bytes.Buffer
+	target := Target{Name: "node1", RDMA: []spec.RDMARecord{{Name: "ens11np0"}}}
+	opts := Options{Bundle: spec.Bundle{}, Output: &output, warnings: newCheckWarnings()}
+	failures := compareNICCounterSnapshots(opts, []Target{target}, map[string]nicCounterSnapshot{}, map[string]nicCounterSnapshot{})
+	if len(failures) != 1 || !strings.Contains(failures[0], "no counter snapshot") {
+		t.Fatalf("a missing snapshot must fail, got %#v", failures)
+	}
+}
+
+func TestCounterWhitelistClassification(t *testing.T) {
+	w := newCounterWhitelist(spec.CheckCounterWhitelist{})
+	for _, name := range []string{
+		"port_xmit_wait", "np_cnp_sent", "rp_cnp_ignored", "rx_prio3_pause_duration",
+		"rx_corrected_bits_phy", "corrected_blocks", "corrected_bits",
+		"counters.port_xmit_wait", "link_xon_rx.nic", "port.link_xoff_tx", "cnpHandled",
+	} {
+		if got := w.classify(name); got != counterClassPass {
+			t.Fatalf("%s should pass, got %s", name, got)
 		}
 	}
-	for _, name := range []string{"rx_crc_errors_phy", "rx_pcs_symbol_err_phy", "rs_fec_uncorrectable_blocks"} {
-		if !isAbnormalNICCounter(name) {
-			t.Fatalf("%s must remain an abnormal counter", name)
+	for _, name := range []string{
+		"rx_crc_errors_phy", "rx_err_lane_0_phy", "roce_adp_retrans", "roce_adp_retrans_to",
+		"rx_prio3_buf_discard", "rx_prio3_cong_discard", "uncorrectable_blocks",
+		"counters.port_rcv_errors", "hw_counters.duplicate_request", "res_timeout",
+		"rx_dropped.nic", "port.rx_discards", "RNR sent",
+	} {
+		if got := w.classify(name); got != counterClassWarn {
+			t.Fatalf("%s should warn, got %s", name, got)
+		}
+	}
+	for _, name := range []string{
+		"rx_packets", "tx_bytes", "rx_queue_0_packets", "lifespan",
+		"counters.port_xmit_data", "some_unknown_counter",
+	} {
+		if got := w.classify(name); got != counterClassIgnore {
+			t.Fatalf("%s should be ignored, got %s", name, got)
+		}
+	}
+}
+
+func TestCounterWhitelistConfigOverridesBuiltin(t *testing.T) {
+	w := newCounterWhitelist(spec.CheckCounterWhitelist{
+		Pass:   []string{"rx_discards_phy"},
+		Warn:   []string{"np_cnp_sent"},
+		Ignore: []string{"rx_crc_errors_phy"},
+	})
+	if got := w.classify("rx_discards_phy"); got != counterClassPass {
+		t.Fatalf("configuration did not reclassify a builtin warn entry: %s", got)
+	}
+	if got := w.classify("np_cnp_sent"); got != counterClassWarn {
+		t.Fatalf("configuration did not reclassify a builtin pass entry: %s", got)
+	}
+	if got := w.classify("rx_crc_errors_phy"); got != counterClassIgnore {
+		t.Fatalf("configuration did not blacklist a builtin entry: %s", got)
+	}
+	if !strings.Contains(w.summary(), "from bundle") {
+		t.Fatalf("summary does not report the bundle contribution: %s", w.summary())
+	}
+}
+
+func TestCounterWhitelistConfigValidation(t *testing.T) {
+	cases := []spec.CheckCounterWhitelist{
+		{Pass: []string{"  "}},
+		{Pass: []string{"rx*err"}},
+		{Pass: []string{"rx_packets"}, Warn: []string{"RX_PACKETS"}},
+		{Pass: []string{"bad|name"}},
+	}
+	for idx, cfg := range cases {
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("case %d: invalid counter whitelist was accepted", idx)
 		}
 	}
 }
@@ -1030,15 +1186,16 @@ counters.port_xmit_data: 10
 	}
 }
 
-func TestCompareRDMADeviceCounterSnapshotsSummarizesAbnormalDeltas(t *testing.T) {
+func TestCompareRDMADeviceCounterSnapshotsWarnsOnWhitelistedDeltas(t *testing.T) {
 	var output bytes.Buffer
 	opts := Options{
-		Bundle: spec.Bundle{Check: spec.CheckConfig{Bandwidth: spec.CheckBandwidthConfig{RDMAGroups: []spec.CheckRDMAGroup{{IBDevice: "mlx5_1"}}}}},
-		Output: &output,
+		Bundle:   spec.Bundle{Check: spec.CheckConfig{Bandwidth: spec.CheckBandwidthConfig{RDMAGroups: []spec.CheckRDMAGroup{{IBDevice: "mlx5_1"}}}}},
+		Output:   &output,
+		warnings: newCheckWarnings(),
 	}
 	target := Target{Name: "node1"}
 	before := map[string]rdmaDeviceCounterSnapshot{
-		"node1": {
+		targetKey(target): {
 			Devices: map[string]map[string]map[string]int64{
 				"mlx5_1": {
 					"1": {
@@ -1052,7 +1209,7 @@ func TestCompareRDMADeviceCounterSnapshotsSummarizesAbnormalDeltas(t *testing.T)
 		},
 	}
 	after := map[string]rdmaDeviceCounterSnapshot{
-		"node1": {
+		targetKey(target): {
 			Devices: map[string]map[string]map[string]int64{
 				"mlx5_1": {
 					"1": {
@@ -1066,24 +1223,26 @@ func TestCompareRDMADeviceCounterSnapshotsSummarizesAbnormalDeltas(t *testing.T)
 		},
 	}
 	failures := compareRDMADeviceCounterSnapshots(opts, []Target{target}, resolvedRDMAGroups{
-		"node1": {{IBDevice: "mlx5_1"}},
+		targetKey(target): {{IBDevice: "mlx5_1"}},
 	}, before, after)
-	if len(failures) != 1 {
-		t.Fatalf("expected summarized failure, got %#v", failures)
+	if len(failures) != 0 {
+		t.Fatalf("rdma counter deltas must never fail the check, got %#v", failures)
+	}
+	if len(opts.warnings.list()) != 1 {
+		t.Fatalf("expected one warning for roce_adp_retrans, got %#v", opts.warnings.list())
 	}
 	got := output.String()
 	for _, want := range []string{
 		"RDMA device counter delta summary:",
-		"INFO",
-		"counters.port_xmit_data",
-		"+50",
-		"\033[31mFAIL",
+		"\033[32mPASS",
 		"hw_counters.roce_adp_retrans",
 		"+2",
 		"hw_counters.port_xmit_wait",
 		"+9",
 		"hw_counters.rp_cnp_handled",
 		"+1",
+		"unrecognized counter name(s) ignored",
+		"counters.port_xmit_data",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected %q in output:\n%s", want, got)
@@ -1155,6 +1314,46 @@ allocated mmap buffer of size 131072 at 0x7f37a7356000
 	}
 	if got != 344.50 {
 		t.Fatalf("unexpected bandwidth: %v", got)
+	}
+}
+
+func TestParseBandwidthGBitsRequiresTheResultHeader(t *testing.T) {
+	if _, ok := ParseBandwidthGBits("65536 1000 389.51 388.42"); ok {
+		t.Fatal("a numeric line without the perftest header must not be read as bandwidth")
+	}
+}
+
+func TestParseBandwidthGBitsUsesTheRowBelowTheHeader(t *testing.T) {
+	got, ok := ParseBandwidthGBits(`
+ #bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]
+ 65536      1000           389.51             388.42
+ ---------------------------------------------------------------------------------------
+ 99999      1              1.00               2.00
+`)
+	if !ok {
+		t.Fatal("expected bandwidth to parse")
+	}
+	if got != 388.42 {
+		t.Fatalf("bandwidth came from the wrong row: %v", got)
+	}
+}
+
+func TestParseBandwidthGBitsRejectsNonFiniteValues(t *testing.T) {
+	if _, ok := ParseBandwidthGBits("#bytes #iterations BW peak[Gb/sec] BW average[Gb/sec]\n65536 1000 inf inf"); ok {
+		t.Fatal("a non-finite bandwidth value must not be accepted")
+	}
+}
+
+func TestResultFromOutputFailsWhenNoBandwidthWasMeasured(t *testing.T) {
+	stream := checkStream{ServerGroup: spec.CheckRDMAGroup{IBDevice: "mlx5_1"}, ClientGroup: spec.CheckRDMAGroup{IBDevice: "mlx5_2"}}
+	cfg := spec.CheckBandwidthConfig{MinGBits: 100, MinGBitsSet: true}
+	result := resultFromOutput(cfg, Target{Name: "server"}, Target{Name: "client"}, stream, "connection refused", false)
+	if result.Passed || result.Measured || result.NoDataReason == "" {
+		t.Fatalf("missing bandwidth data must fail with a reason: %#v", result)
+	}
+	preview := resultFromOutput(cfg, Target{Name: "server"}, Target{Name: "client"}, stream, "", true)
+	if !preview.Passed || !preview.DryRun {
+		t.Fatalf("dry-run preview must keep its previous behavior: %#v", preview)
 	}
 }
 

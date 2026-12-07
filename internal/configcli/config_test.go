@@ -106,3 +106,79 @@ func TestConfigBundleOnlyCannotDropLegacyPlanning(t *testing.T) {
 		t.Fatal("bundle was modified")
 	}
 }
+
+func TestConfigNonInteractiveRefusesToIgnoreExplicitTemplate(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := configure.ResolvePaths(root, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p.Directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.Bundle, []byte(`{"platform":{"os_family":"ubuntu"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.Inventory, []byte("hostname,mgmt_ip\na,10.0.0.2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(root, "other-bundle.json")
+	if err := os.WriteFile(other, []byte(`{"platform":{"os_family":"ubuntu"},"defaults":{"mgmt_mtu":9000}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run("env_init", []string{"--project", root, "--yes", "--bundle-template", other})
+	if err == nil || !strings.Contains(err.Error(), "--replace") {
+		t.Fatalf("a non-interactive run must not silently keep the old file: %v", err)
+	}
+	after, err := os.ReadFile(p.Bundle)
+	if err != nil || !strings.Contains(string(after), "ubuntu") {
+		t.Fatalf("planning must stay untouched: %s %v", after, err)
+	}
+	// With --replace the template is used.
+	if err := Run("env_init", []string{"--project", root, "--yes", "--replace", "--bundle-template", other}); err != nil {
+		t.Fatalf("explicit replacement failed: %v", err)
+	}
+	replaced, err := os.ReadFile(p.Bundle)
+	if err != nil || !strings.Contains(string(replaced), "mgmt_mtu") {
+		t.Fatalf("the supplied template was not used: %s %v", replaced, err)
+	}
+}
+
+func TestConfigLegacyMigrationRequiresConfirmation(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := configure.ResolvePaths(root, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p.Directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.Bundle, []byte(`{"platform":{"os_family":"ubuntu"},"post_power_action":{"action":"none"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy := "host_id,mgmt_ip,rdma1_ip\na,10.0.0.2,172.18.0.2\n"
+	if err := os.WriteFile(p.Inventory, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run("env_init", []string{"--project", root, "--yes"})
+	if err == nil || !strings.Contains(err.Error(), "--migrate-legacy") {
+		t.Fatalf("a silent legacy migration must be refused: %v", err)
+	}
+	unchanged, err := os.ReadFile(p.Inventory)
+	if err != nil || string(unchanged) != legacy {
+		t.Fatalf("inventory must stay untouched: %s %v", unchanged, err)
+	}
+	if err := Run("env_init", []string{"--project", root, "--yes", "--migrate-legacy"}); err != nil {
+		t.Fatalf("confirmed migration failed: %v", err)
+	}
+	migrated, err := os.ReadFile(p.Inventory)
+	if err != nil || !strings.HasPrefix(string(migrated), "hostname,") {
+		t.Fatalf("inventory was not migrated: %s %v", migrated, err)
+	}
+}

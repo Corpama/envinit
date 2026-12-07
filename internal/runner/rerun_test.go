@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -74,37 +73,69 @@ func TestManagedFileRepeatedWriteAndModeRepair(t *testing.T) {
 	}
 }
 
-func TestInterruptedOperationIsNotReplayed(t *testing.T) {
+func TestInterruptedOperationIsRerun(t *testing.T) {
 	a := &App{Root: t.TempDir(), Output: io.Discard}
 	calls := 0
 	run := func() error { calls++; return errors.New("interrupted") }
-	if a.executeRecorded("install", "material", "", run) == nil {
+	if a.executeRecordedOp(recordedOperation{ID: "install", Input: "material"}, run) == nil {
 		t.Fatal("expected failure")
 	}
-	if a.executeRecorded("install", "material", "", run) == nil {
-		t.Fatal("expected recovery gate")
+	if a.executeRecordedOp(recordedOperation{ID: "install", Input: "material"}, run) == nil {
+		t.Fatal("expected failure")
 	}
-	if calls != 1 {
-		t.Fatalf("replayed interrupted operation %d times", calls)
+	if calls != 2 {
+		t.Fatalf("interrupted operation was not rerun: %d calls", calls)
 	}
 }
 
-func TestSuccessfulUnverifiedOperationIsNotReplayed(t *testing.T) {
+func TestSuccessfulOperationIsSkippedUntilForced(t *testing.T) {
 	a := &App{Root: t.TempDir(), Output: io.Discard}
 	calls := 0
 	run := func() error { calls++; return nil }
-	if err := a.executeRecorded("firmware", "material", "", run); err != nil {
+	op := recordedOperation{ID: "firmware", Input: "material"}
+	if err := a.executeRecordedOp(op, run); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.executeRecorded("firmware", "material", "", run); err == nil || !strings.Contains(err.Error(), "needs attention") {
-		t.Fatalf("expected unverified recovery gate, got %v", err)
+	if err := a.executeRecordedOp(op, run); err != nil {
+		t.Fatal(err)
 	}
 	if calls != 1 {
-		t.Fatalf("replayed unverified operation %d times", calls)
+		t.Fatalf("successful operation was replayed: %d calls", calls)
+	}
+	a.RerunRecorded = true
+	if err := a.executeRecordedOp(op, run); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("--rerun-recorded did not force a rerun: %d calls", calls)
 	}
 }
 
-func TestCompletionCheckMakesOperationRepeatable(t *testing.T) {
+func TestFailedOperationKeepsLastErrorAndAttemptCount(t *testing.T) {
+	a := &App{Root: t.TempDir(), Output: io.Discard}
+	op := recordedOperation{ID: "ofed", Input: "material"}
+	if err := a.executeRecordedOp(op, func() error { return errors.New("installer exited 3") }); err == nil {
+		t.Fatal("expected failure")
+	}
+	if err := a.executeRecordedOp(op, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	state, err := a.loadOperationState(a.operationStatePath("ofed"), "ofed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", state.Attempts)
+	}
+	if state.Error != "installer exited 3" {
+		t.Fatalf("last failure was not preserved: %q", state.Error)
+	}
+	if state.FirstSuccessAt == nil {
+		t.Fatal("first success timestamp was not recorded")
+	}
+}
+
+func TestCompletionCheckIsInformationalOnly(t *testing.T) {
 	root := t.TempDir()
 	marker := filepath.Join(root, "complete")
 	a := &App{Root: root, Output: io.Discard}
@@ -113,15 +144,31 @@ func TestCompletionCheckMakesOperationRepeatable(t *testing.T) {
 		calls++
 		return os.WriteFile(marker, []byte("ok"), 0o600)
 	}
-	check := "test -f " + marker
-	if err := a.executeRecorded("installer", "material", check, run); err != nil {
+	// The check fails before and after execution; the exit status still decides.
+	op := recordedOperation{ID: "installer", Input: "material", LogCheck: "test -f " + filepath.Join(root, "missing")}
+	if err := a.executeRecordedOp(op, run); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.executeRecorded("installer", "material", check, run); err != nil {
+	if err := a.executeRecordedOp(op, run); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {
-		t.Fatalf("completion check did not suppress replay: %d", calls)
+		t.Fatalf("informational check changed the decision: %d calls", calls)
+	}
+}
+
+func TestPostTaskOperationIDIsStableAcrossReordering(t *testing.T) {
+	named := spec.PostTask{Name: "reload", Type: "cmd", Command: "systemctl daemon-reload"}
+	if got := postTaskOperationID(named); got != "post/cmd/reload" {
+		t.Fatalf("named id = %q", got)
+	}
+	unnamed := spec.PostTask{Type: "cmd", Command: "echo hi"}
+	first := postTaskOperationID(unnamed)
+	if first != postTaskOperationID(spec.PostTask{Type: "cmd", Command: "echo hi"}) {
+		t.Fatal("unnamed id is not derived from the command")
+	}
+	if first == postTaskOperationID(spec.PostTask{Type: "cmd", Command: "echo bye"}) {
+		t.Fatal("different commands share an id")
 	}
 }
 
@@ -221,8 +268,12 @@ func TestBindingStateRestoresManagementAndRDMA(t *testing.T) {
 	if err := a.saveBindingState("plan", bindings); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.restoreBindingState("plan"); err != nil {
+	reused, err := a.restoreBindingState("plan")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !reused {
+		t.Fatal("saved confirmation matching the plan must be reused")
 	}
 	if len(a.Machine.MgmtMACs) != 1 || a.Machine.MgmtMACs[0] != bindings[0].MAC || a.Machine.RDMA[0].MAC != bindings[1].MAC {
 		t.Fatalf("bindings not restored: mgmt=%v rdma=%v", a.Machine.MgmtMACs, a.Machine.RDMA)

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"reflect"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -14,19 +16,37 @@ import (
 )
 
 func (a *App) runNetworkStage() error {
-	if !a.DryRun && !a.networkWorker && (a.Root == "" || a.Root == "/") && os.Getenv("SSH_CONNECTION") != "" && a.Bundle.ApplyNetworkImmediately() {
-		return a.runDetachedNetworkStage()
+	if !a.DryRun && !a.networkWorker && (a.Root == "" || a.Root == "/") && a.Bundle.ApplyNetworkImmediately() {
+		// Detaching must not depend on an environment variable that sudo or a
+		// wrapper may strip; the parent process chain decides.
+		if remote, reason := remoteSession(); remote {
+			a.logf("remote session detected (%s); the network stage runs detached so it survives the connection", reason)
+			return a.runDetachedNetworkStage()
+		}
 	}
 	if err := a.beginNetworkTransaction(); err != nil {
 		return err
 	}
-	if err := a.runNetworkBackendStage(); err != nil {
+	err := func() error {
+		if err := a.runNetworkBackendStage(); err != nil {
+			return err
+		}
+		if err := a.cleanupRetiredNetworkObjects(); err != nil {
+			return err
+		}
+		return a.finishNetworkTransaction()
+	}()
+	if err != nil {
+		// File-level restore only; the armed rollback timer keeps the runtime
+		// fallback alive on purpose.
+		if restoreErr := a.restoreSuspendedNetworkFiles(); restoreErr != nil {
+			a.logf("warning: %v", restoreErr)
+		}
+		a.reportPendingNetworkRollback()
 		return err
 	}
-	if err := a.cleanupRetiredNetworkObjects(); err != nil {
-		return err
-	}
-	return a.finishNetworkTransaction()
+	a.cancelNetworkRollbackTimer()
+	return nil
 }
 
 func (a *App) runNetworkBackendStage() error {
@@ -121,7 +141,9 @@ func (a *App) runNetworkManagerStage() error {
 		if err := a.writeManagedFile(nmDispatcherFile, renderNetworkManagerDispatcher(a.Machine.RDMA), 0o755); err != nil {
 			return err
 		}
-		if err := a.runCmdAllowFailure("", nil, "restorecon", nmDispatcherFile); err != nil {
+		if _, err := exec.LookPath("restorecon"); err != nil {
+			a.logf("skip restorecon on %s: not installed", nmDispatcherFile)
+		} else if err := a.runCmdAllowFailure("", nil, "restorecon", nmDispatcherFile); err != nil {
 			return err
 		}
 	}
@@ -264,6 +286,11 @@ func (a *App) prepareNetworkApply() (bool, error) {
 		if err := a.saveNetworkTransaction(); err != nil {
 			return false, err
 		}
+		// Arm the automatic rollback before any live change, including when an
+		// unfinished transaction is resumed.
+		if err := a.startNetworkRollbackTimer(); err != nil {
+			return false, err
+		}
 		if tx.Phase == "prepared" {
 			if err := a.preflightNetworkTopology(next); err != nil {
 				return false, err
@@ -282,7 +309,7 @@ func (a *App) prepareNetworkApply() (bool, error) {
 			}
 		}
 		if a.Bundle.ApplyNetworkImmediately() && !a.DryRun {
-			if err := atomicWriteFile(a.targetPath("/run/envinit-network-changing"), []byte("network apply\n"), 0o600); err != nil {
+			if err := atomicWriteFile(a.targetPath(networkChangingSentinel), []byte("network apply\n"), 0o600); err != nil {
 				return false, err
 			}
 		}
@@ -290,6 +317,7 @@ func (a *App) prepareNetworkApply() (bool, error) {
 	temporaryBindings := bindings
 	if !a.Bundle.ApplyNetworkImmediately() {
 		a.logf("defer all live interface changes because apply_network_immediately=false")
+		a.deferredNetworkApply = true
 		temporaryBindings = nil
 	} else if a.networkTransaction != nil {
 		var err error
@@ -311,25 +339,6 @@ func (a *App) prepareNetworkApply() (bool, error) {
 		a.logf("temporarily renamed target interface names before applying network settings: %s", strings.Join(renamed, ", "))
 	}
 	return false, nil
-}
-
-func (a *App) applyDeferredNetworkSettings() error {
-	if !a.networkApplyDeferred || !a.Bundle.ApplyNetworkImmediately() {
-		return nil
-	}
-	if !a.DryRun {
-		if err := a.ensureInterfacesReady(); err != nil {
-			return err
-		}
-	}
-	if err := a.applyNetworkSettings(); err != nil {
-		return err
-	}
-	a.networkApplyDeferred = false
-	if a.Bundle.RDMAExists() {
-		a.enableRoCEAdaptiveRouting()
-	}
-	return nil
 }
 
 func (a *App) applyNetworkSettings() error {
@@ -504,8 +513,23 @@ func (a *App) confirmedNICBindings() ([]interfaceBinding, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := a.restoreBindingState(fingerprint); err != nil {
+	reused, err := a.restoreBindingState(fingerprint)
+	if err != nil {
 		return nil, err
+	}
+	if reused {
+		// The saved confirmation still matches this plan, so the operator is not
+		// asked to confirm the same mapping again.
+		bindings := cloneInterfaceBindings(a.confirmedInterfaceBindings)
+		if err := validateReviewBindings(bindings); err != nil {
+			return nil, incompleteNICBindingError(err)
+		}
+		a.interfaceBindingsConfirmed = true
+		a.logf("reuse the NIC binding confirmed by a previous run; no manual review is needed")
+		if err := a.persistSelectedRDMAInterfaces(bindings); err != nil {
+			return nil, err
+		}
+		return bindings, nil
 	}
 	bindings, err := a.interfaceBindings()
 	if err != nil {
@@ -595,7 +619,9 @@ func (a *App) confirmInterfaceBindingsInteractively(bindings []interfaceBinding,
 	if err != nil {
 		return nil, err
 	}
-	syncConfirmedInterfaceBindings(a, confirmed)
+	if err := syncConfirmedInterfaceBindings(a, confirmed); err != nil {
+		return nil, err
+	}
 	return confirmed, nil
 }
 
@@ -608,24 +634,76 @@ func bindingsNeedManualReview(bindings []interfaceBinding) bool {
 	return false
 }
 
-func syncConfirmedInterfaceBindings(a *App, bindings []interfaceBinding) {
-	mgmtIdx := 0
-	rdmaIdx := 0
+// syncConfirmedInterfaceBindings writes the reviewed physical NICs back into the
+// machine plan by target name. Matching by row index silently mis-assigns the
+// MACs after the operator swaps two targets in the review TUI, and the wrong
+// mapping would then be persisted.
+func syncConfirmedInterfaceBindings(a *App, bindings []interfaceBinding) error {
+	mgmtMACs := map[string]string{}
+	rdmaMACs := map[string]string{}
 	for _, binding := range bindings {
+		name := strings.TrimSpace(binding.Name)
+		if name == "" {
+			return fmt.Errorf("confirmed NIC binding for %s has no target name (mac=%s); review the binding again", binding.Kind, binding.MAC)
+		}
 		switch binding.Kind {
 		case "mgmt":
-			for len(a.Machine.MgmtMACs) <= mgmtIdx {
-				a.Machine.MgmtMACs = append(a.Machine.MgmtMACs, "")
+			if _, exists := mgmtMACs[name]; exists {
+				return fmt.Errorf("confirmed NIC bindings contain management target %q twice; review the binding again", name)
 			}
-			a.Machine.MgmtMACs[mgmtIdx] = binding.MAC
-			mgmtIdx++
+			mgmtMACs[name] = binding.MAC
 		case "rdma":
-			if rdmaIdx < len(a.Machine.RDMA) {
-				a.Machine.RDMA[rdmaIdx].MAC = binding.MAC
+			if _, exists := rdmaMACs[name]; exists {
+				return fmt.Errorf("confirmed NIC bindings contain RDMA target %q twice; review the binding again", name)
 			}
-			rdmaIdx++
+			rdmaMACs[name] = binding.MAC
+		default:
+			return fmt.Errorf("confirmed NIC binding %q has unknown kind %q", name, binding.Kind)
 		}
 	}
+	for idx, name := range a.Machine.MgmtIfaces {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		mac, ok := mgmtMACs[name]
+		if !ok {
+			return fmt.Errorf("confirmed NIC bindings do not cover management target %q; review the binding again", name)
+		}
+		for len(a.Machine.MgmtMACs) <= idx {
+			a.Machine.MgmtMACs = append(a.Machine.MgmtMACs, "")
+		}
+		a.Machine.MgmtMACs[idx] = mac
+		delete(mgmtMACs, name)
+	}
+	for idx, item := range a.Machine.RDMA {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		mac, ok := rdmaMACs[name]
+		if !ok {
+			return fmt.Errorf("confirmed NIC bindings do not cover RDMA target %q; review the binding again", name)
+		}
+		a.Machine.RDMA[idx].MAC = mac
+		delete(rdmaMACs, name)
+	}
+	if len(mgmtMACs) > 0 || len(rdmaMACs) > 0 {
+		return fmt.Errorf("confirmed NIC bindings contain target name(s) that are not in the plan: %s", strings.Join(sortedBindingNames(mgmtMACs, rdmaMACs), ", "))
+	}
+	return nil
+}
+
+func sortedBindingNames(mgmtMACs, rdmaMACs map[string]string) []string {
+	names := make([]string, 0, len(mgmtMACs)+len(rdmaMACs))
+	for name := range mgmtMACs {
+		names = append(names, name)
+	}
+	for name := range rdmaMACs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 func (a *App) persistSelectedRDMAInterfaces(bindings []interfaceBinding) error {
@@ -637,7 +715,9 @@ func (a *App) persistSelectedRDMAInterfaces(bindings []interfaceBinding) error {
 		return nil
 	}
 	before := a.managedFileRevision
-	if err := a.writeManagedFile(rdmaSelectedFile, content, 0o644); err != nil {
+	// State under /var/lib/envinit is private to root, like every other state
+	// file; rdma.service reads it as root.
+	if err := a.writeManagedFile(rdmaSelectedFile, content, 0o600); err != nil {
 		return err
 	}
 	if err := a.ensureLegacyRDMASelectedLink(); err != nil {
@@ -688,9 +768,13 @@ func (a *App) pathExists(systemPath string) bool {
 	return err == nil
 }
 
-func (a *App) canConfirmNICBindingsForStandaloneStage() bool {
-	if len(a.Machine.RDMA) == 0 {
-		return false
+// nicBindingReviewRequired reports whether this run touches physical NIC
+// mapping. Only the network and udev stages do; a standalone sysctl, mlxconfig,
+// post or hostname run must not probe NICs, ask for confirmation, rewrite the
+// selected-interface file, or restart rdma.service.
+func (a *App) nicBindingReviewRequired() bool {
+	if len(a.Stages) == 0 {
+		return true
 	}
-	return !a.DryRun || a.pathExists("/sys/class/net")
+	return a.stageEnabled("network") || a.stageEnabled("udev")
 }

@@ -24,7 +24,7 @@ func collectBandwidthNICSpeeds(opts Options, targets []Target) bandwidthSpeedInv
 		for index, record := range target.RDMA {
 			byIndex[index] = bandwidthNICSpeed{Interface: strings.TrimSpace(record.Name), Error: "speed probe returned no data"}
 		}
-		inventory[target.Name] = byIndex
+		inventory[targetKey(target)] = byIndex
 		if len(target.RDMA) == 0 {
 			continue
 		}
@@ -102,10 +102,11 @@ func bandwidthSpeedLabel(mbps int) string {
 }
 
 func bandwidthStreamsForTargets(opts Options, server, client Target, groups resolvedRDMAGroups) []checkStream {
-	streams := bandwidthStreamsForGroups(opts.Bundle.Check.Bandwidth, groups[server.Name], groups[client.Name])
+	basePort := bandwidthBasePort(opts.Bundle.Check.Bandwidth) + opts.bandwidthPortOffset
+	streams := bandwidthStreamsForGroupsAtPort(opts.Bundle.Check.Bandwidth, groups[targetKey(server)], groups[targetKey(client)], basePort)
 	for index := range streams {
-		streams[index].ServerSpeed = opts.bandwidthSpeeds.speed(server.Name, streams[index].ServerRDMAIndex)
-		streams[index].ClientSpeed = opts.bandwidthSpeeds.speed(client.Name, streams[index].ClientRDMAIndex)
+		streams[index].ServerSpeed = opts.bandwidthSpeeds.speed(targetKey(server), streams[index].ServerRDMAIndex)
+		streams[index].ClientSpeed = opts.bandwidthSpeeds.speed(targetKey(client), streams[index].ClientRDMAIndex)
 	}
 	return streams
 }

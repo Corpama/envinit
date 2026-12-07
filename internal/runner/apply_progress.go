@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,8 +25,10 @@ type applyProgress struct {
 	Version             int      `json:"version"`
 	HostID              string   `json:"host_id"`
 	ConfigurationSHA256 string   `json:"configuration_sha256"`
+	ResolvedNICs        []string `json:"resolved_nics,omitempty"`
 	CompletedStages     []string `json:"completed_stages"`
 	CurrentStage        string   `json:"current_stage,omitempty"`
+	Status              string   `json:"status,omitempty"`
 	LastError           string   `json:"last_error,omitempty"`
 	UpdatedAt           string   `json:"updated_at"`
 }
@@ -40,6 +43,9 @@ func (a *App) runStagesWithProgress() error {
 			return err
 		}
 		a.logf("cleared saved apply progress because --restart was requested")
+		if err := a.clearOperationStates(); err != nil {
+			return err
+		}
 	}
 	progress, err := a.loadApplyProgress(fingerprint)
 	if err != nil {
@@ -69,13 +75,21 @@ func (a *App) runStagesWithProgress() error {
 		}
 		progress.CurrentStage = stage
 		progress.LastError = ""
+		progress.Status = "running"
 		if err := a.saveApplyProgress(progress); err != nil {
 			return err
 		}
 		if err := a.executeStage(stage); err != nil {
 			progress.LastError = err.Error()
+			progress.Status = "failed"
+			if a.interrupted() {
+				progress.Status = "interrupted"
+			}
 			if saveErr := a.saveApplyProgress(progress); saveErr != nil {
 				return fmt.Errorf("stage %s failed: %v; additionally failed to save apply progress: %w", stage, err, saveErr)
+			}
+			if progress.Status == "interrupted" {
+				a.logf("apply progress recorded stage %s as interrupted; the next apply retries it", stage)
 			}
 			return fmt.Errorf("stage %s failed; progress saved and the next apply will retry this stage: %w", stage, err)
 		}
@@ -83,9 +97,14 @@ func (a *App) runStagesWithProgress() error {
 		progress.CompletedStages = orderedCompletedStages(completed)
 		progress.CurrentStage = ""
 		progress.LastError = ""
+		progress.Status = "running"
 		if err := a.saveApplyProgress(progress); err != nil {
 			return fmt.Errorf("stage %s completed but saving apply progress failed: %w", stage, err)
 		}
+	}
+	progress.Status = "complete"
+	if err := a.saveApplyProgress(progress); err != nil {
+		return err
 	}
 	a.logf("apply progress: all stages are complete; use --restart to run the full workflow again")
 	return nil
@@ -109,6 +128,12 @@ func (a *App) loadApplyProgress(fingerprint string) (applyProgress, error) {
 		a.logf("ignore saved apply progress because the version, host, or resolved configuration changed; start from software")
 		return progress, nil
 	}
+	if len(saved.ResolvedNICs) > 0 {
+		if current := a.fingerprintNICs(); !equalStringSlices(saved.ResolvedNICs, current) {
+			a.logf("ignore saved apply progress because the resolved physical NIC mapping changed; start from software")
+			return progress, nil
+		}
+	}
 	savedCompleted := make(map[string]bool, len(saved.CompletedStages))
 	for _, stage := range saved.CompletedStages {
 		savedCompleted[stage] = true
@@ -131,6 +156,7 @@ func (a *App) loadApplyProgress(fingerprint string) (applyProgress, error) {
 
 func (a *App) saveApplyProgress(progress applyProgress) error {
 	progress.Version = applyProgressVersion
+	progress.ResolvedNICs = a.fingerprintNICs()
 	progress.UpdatedAt = a.applyProgressNow().UTC().Format(time.RFC3339)
 	data, err := json.MarshalIndent(progress, "", "  ")
 	if err != nil {
@@ -138,7 +164,7 @@ func (a *App) saveApplyProgress(progress applyProgress) error {
 	}
 	data = append(data, '\n')
 	path := a.targetPath(applyProgressFile)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create apply progress directory: %w", err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".apply-progress-*.tmp")
@@ -146,6 +172,7 @@ func (a *App) saveApplyProgress(progress applyProgress) error {
 		return fmt.Errorf("create apply progress temporary file: %w", err)
 	}
 	tmpPath := tmp.Name()
+	registerTempArtifact(tmpPath)
 	defer os.Remove(tmpPath)
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
@@ -196,6 +223,10 @@ func (a *App) applyConfigurationFingerprint() (string, error) {
 	}
 	applyBundle := a.Bundle
 	applyBundle.Check = spec.CheckConfig{}
+	// Timeouts and completion checks decide how a stage runs, not what it has to
+	// reach. Changing them must not invalidate finished work.
+	applyBundle.ApplyTimeouts = spec.ApplyTimeouts{}
+	applyBundle.StageChecks = nil
 	payload := struct {
 		Bundle any `json:"bundle"`
 		Source any `json:"inventory_record"`
@@ -223,4 +254,55 @@ func orderedCompletedStages(completed map[string]bool) []string {
 		}
 	}
 	return out
+}
+
+// fingerprintNICs describes the physical NICs this run actually works with:
+// target name, MAC and PCI slot. Completed stages depend on that mapping, so a
+// rebinding has to invalidate saved progress.
+func (a *App) fingerprintNICs() []string {
+	bindings := a.confirmedInterfaceBindings
+	if len(bindings) == 0 {
+		bindings = a.savedBindings()
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	pciByMAC := map[string]string{}
+	if devices, err := a.discoverNetDevices(); err == nil {
+		for _, device := range devices {
+			pciByMAC[strings.ToLower(strings.TrimSpace(device.MAC))] = device.PCI
+		}
+	}
+	out := make([]string, 0, len(bindings))
+	for _, binding := range bindings {
+		mac := strings.ToLower(strings.TrimSpace(binding.MAC))
+		out = append(out, fmt.Sprintf("%s/%s/%s/%s", binding.Kind, strings.TrimSpace(binding.Name), mac, pciByMAC[mac]))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// savedBindings reads the persisted confirmation without adopting it.
+func (a *App) savedBindings() []interfaceBinding {
+	raw, err := os.ReadFile(a.targetPath("/var/lib/envinit/nic-bindings.json"))
+	if err != nil {
+		return nil
+	}
+	var state bindingState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return nil
+	}
+	return state.Bindings
+}
+
+func equalStringSlices(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for idx := range left {
+		if left[idx] != right[idx] {
+			return false
+		}
+	}
+	return true
 }

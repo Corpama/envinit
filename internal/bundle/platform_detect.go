@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -20,7 +21,7 @@ func defaultPlatformDetector() platformDetector {
 	}
 }
 
-func applyDetectedPlatformDefaults(b *spec.Bundle, detector platformDetector) {
+func applyDetectedPlatformDefaults(b *spec.Bundle, detector platformDetector) error {
 	osFamilyUnset := strings.TrimSpace(b.Platform.OSFamily) == "" || strings.EqualFold(strings.TrimSpace(b.Platform.OSFamily), "auto")
 	packageManagerUnset := strings.TrimSpace(b.Platform.PackageManager) == "" || strings.EqualFold(strings.TrimSpace(b.Platform.PackageManager), "auto")
 	if strings.EqualFold(strings.TrimSpace(b.Platform.OSFamily), "auto") {
@@ -33,10 +34,40 @@ func applyDetectedPlatformDefaults(b *spec.Bundle, detector platformDetector) {
 	if osFamilyUnset && strings.TrimSpace(detected.OSFamily) != "" {
 		b.Platform.OSFamily = detected.OSFamily
 	}
-	if packageManagerUnset && strings.TrimSpace(detected.PackageManager) != "" {
-		b.Platform.PackageManager = detected.PackageManager
+	if packageManagerUnset {
+		if !osFamilyUnset {
+			// The declared system type is authoritative; borrowing the package
+			// manager from whatever host runs the tool can produce a mixed plan
+			// such as "Ubuntu + yum + netplan".
+			if err := checkDeclaredPlatformPackageManager(b.Platform.OSFamily, detected.PackageManager); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(detected.PackageManager) != "" {
+			b.Platform.PackageManager = detected.PackageManager
+		}
 	}
 	b.Platform.NetworkBackend = reconcileDetectedNetworkBackend(detected, b.Platform.NetworkBackend)
+	return nil
+}
+
+func checkDeclaredPlatformPackageManager(osFamily, detected string) error {
+	declared := strings.ToLower(strings.TrimSpace(osFamily))
+	detected = strings.ToLower(strings.TrimSpace(detected))
+	if detected == "" {
+		return fmt.Errorf("platform.os_family %q is declared but platform.package_manager is empty and cannot be detected; set platform.package_manager explicitly", osFamily)
+	}
+	switch {
+	case declared == "ubuntu" || declared == "debian":
+		if detected != "apt" {
+			return fmt.Errorf("platform.os_family %q does not match the detected package manager %q; set platform.package_manager explicitly", osFamily, detected)
+		}
+	case detectedRedHatFamily(declared):
+		if detected != "yum" {
+			return fmt.Errorf("platform.os_family %q does not match the detected package manager %q; set platform.package_manager explicitly", osFamily, detected)
+		}
+	}
+	return nil
 }
 
 func (d platformDetector) detect() spec.PlatformConfig {

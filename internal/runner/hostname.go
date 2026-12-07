@@ -25,8 +25,12 @@ func (a *App) describeHostnameAction() string {
 	return fmt.Sprintf("set system hostname from %s to %s", current, desired)
 }
 
+// ensureHostname is the hostname stage: it only runs when that stage is
+// selected, so it is protected by the stage progress file and stage timeout
+// like every other stage.
 func (a *App) ensureHostname() error {
 	if !a.HostSpecified {
+		a.logf("skip hostname: no host was selected from the inventory")
 		return nil
 	}
 	desired := strings.TrimSpace(a.Machine.Hostname)

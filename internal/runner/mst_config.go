@@ -29,6 +29,7 @@ type mstDevice struct {
 type mstSelection struct {
 	SchemaVersion  int         `json:"schema_version,omitempty"`
 	RDMAInterfaces []string    `json:"rdma_interfaces,omitempty"`
+	RDMAMACs       []string    `json:"rdma_macs,omitempty"`
 	Devices        []mstDevice `json:"mlxconfig_devices"`
 }
 
@@ -51,6 +52,10 @@ func (a *App) mlxconfigDevices() ([]string, error) {
 		return nil, err
 	}
 	if len(candidates) == 0 {
+		if a.DryRun {
+			a.logf("dry-run: no MST device is visible without starting the MST driver, so mlxconfig actions are not previewed")
+			return nil, nil
+		}
 		return nil, errors.New("no MST pciconf devices discovered under /dev/mst; run mst start and verify Mellanox devices are present")
 	}
 	a.markRecommendedMSTDevices(candidates)
@@ -149,14 +154,9 @@ func (a *App) ensureMSTStartedForDiscovery() error {
 		return nil
 	}
 	if a.DryRun {
-		a.logf("run (discovery): mst start")
-		data, err := exec.Command("mst", "start").CombinedOutput()
-		if strings.TrimSpace(string(data)) != "" {
-			a.logf("capture: %s", strings.TrimSpace(string(data)))
-		}
-		if err != nil {
-			return fmt.Errorf("start MST for discovery: %w", err)
-		}
+		// A preview must stay read-only: 'mst start' loads the MST driver and
+		// changes the running system, so discovery only reports what is visible.
+		a.logf("dry-run: read-only probe found no /dev/mst/*_pciconf* device; a real run runs 'mst start' before discovery")
 		return nil
 	}
 	return a.runCmd("", nil, "mst", "start")
@@ -285,22 +285,10 @@ func (a *App) validateMSTSelection(selection mstSelection, candidates []mstDevic
 	if len(selection.Devices) == 0 {
 		return fmt.Errorf("%s does not contain any mlxconfig devices", mstSelectionFile)
 	}
-	expectedRDMA := a.currentRDMAInterfaceNames()
-	if len(expectedRDMA) > 0 && len(selection.RDMAInterfaces) != len(expectedRDMA) {
-		return fmt.Errorf("persisted MST selection covers %d RDMA interface(s), current confirmation has %d", len(selection.RDMAInterfaces), len(expectedRDMA))
-	}
-	if len(expectedRDMA) > 0 && !sameStringSet(selection.RDMAInterfaces, expectedRDMA) {
-		return fmt.Errorf("persisted MST RDMA interface set %s does not match current confirmation %s", strings.Join(selection.RDMAInterfaces, ","), strings.Join(expectedRDMA, ","))
-	}
-	if len(expectedRDMA) > 0 && len(selection.Devices) != len(expectedRDMA) {
-		return fmt.Errorf("persisted MST selection has %d device(s), current RDMA confirmation has %d interface(s)", len(selection.Devices), len(expectedRDMA))
-	}
-
 	candidateByPath := map[string]mstDevice{}
 	for _, candidate := range candidates {
 		candidateByPath[candidate.Path] = candidate
 	}
-	rdmaNames := stringSliceSet(expectedRDMA)
 	seen := map[string]bool{}
 	for _, device := range selection.Devices {
 		path := strings.TrimSpace(device.Path)
@@ -318,15 +306,6 @@ func (a *App) validateMSTSelection(selection mstSelection, candidates []mstDevic
 		if !ok {
 			return fmt.Errorf("persisted MST device %s is not present in current /dev/mst scan", path)
 		}
-		if strings.TrimSpace(device.Net) == "" {
-			return fmt.Errorf("persisted MST device %s does not record NET mapping", path)
-		}
-		if strings.TrimSpace(current.Net) == "" {
-			return fmt.Errorf("current MST status does not provide NET mapping for %s", path)
-		}
-		if device.Net != current.Net {
-			return fmt.Errorf("persisted MST device %s NET changed from %s to %s", path, device.Net, current.Net)
-		}
 		if strings.TrimSpace(device.PCI) == "" {
 			return fmt.Errorf("persisted MST device %s does not record PCI mapping", path)
 		}
@@ -336,11 +315,104 @@ func (a *App) validateMSTSelection(selection mstSelection, candidates []mstDevic
 		if normalizePCI(device.PCI) != normalizePCI(current.PCI) {
 			return fmt.Errorf("persisted MST device %s PCI changed from %s to %s", path, normalizePCI(device.PCI), normalizePCI(current.PCI))
 		}
+	}
+
+	// MACs survive an interface rename, names do not. Prefer the MAC-based
+	// judgement whenever the RDMA MACs are known.
+	if macs := a.currentRDMAMACs(); len(macs) > 0 {
+		if len(selection.Devices) != len(macs) {
+			return fmt.Errorf("persisted MST selection has %d device(s), current RDMA confirmation has %d MAC(s)", len(selection.Devices), len(macs))
+		}
+		if len(selection.RDMAMACs) > 0 && !sameStringSet(selection.RDMAMACs, macs) {
+			return fmt.Errorf("persisted MST RDMA MAC set %s does not match current confirmation %s", strings.Join(selection.RDMAMACs, ","), strings.Join(macs, ","))
+		}
+		pcis, err := a.rdmaMACPCISet(macs)
+		if err != nil {
+			return err
+		}
+		for _, device := range selection.Devices {
+			pci := normalizePCI(device.PCI)
+			if !pcis[pci] {
+				return fmt.Errorf("persisted MST device %s (PCI %s) does not belong to any confirmed RDMA MAC", device.Path, pci)
+			}
+		}
+		return nil
+	}
+
+	expectedRDMA := a.currentRDMAInterfaceNames()
+	if len(expectedRDMA) > 0 && len(selection.RDMAInterfaces) != len(expectedRDMA) {
+		return fmt.Errorf("persisted MST selection covers %d RDMA interface(s), current confirmation has %d", len(selection.RDMAInterfaces), len(expectedRDMA))
+	}
+	if len(expectedRDMA) > 0 && !sameStringSet(selection.RDMAInterfaces, expectedRDMA) {
+		return fmt.Errorf("persisted MST RDMA interface set %s does not match current confirmation %s", strings.Join(selection.RDMAInterfaces, ","), strings.Join(expectedRDMA, ","))
+	}
+	if len(expectedRDMA) > 0 && len(selection.Devices) != len(expectedRDMA) {
+		return fmt.Errorf("persisted MST selection has %d device(s), current RDMA confirmation has %d interface(s)", len(selection.Devices), len(expectedRDMA))
+	}
+	rdmaNames := stringSliceSet(expectedRDMA)
+	for _, device := range selection.Devices {
+		path := strings.TrimSpace(device.Path)
+		current := candidateByPath[path]
+		if strings.TrimSpace(device.Net) == "" {
+			return fmt.Errorf("persisted MST device %s does not record NET mapping", path)
+		}
+		if strings.TrimSpace(current.Net) == "" {
+			return fmt.Errorf("current MST status does not provide NET mapping for %s", path)
+		}
+		if device.Net != current.Net {
+			return fmt.Errorf("persisted MST device %s NET changed from %s to %s", path, device.Net, current.Net)
+		}
 		if len(rdmaNames) > 0 && !rdmaNames[device.Net] {
 			return fmt.Errorf("persisted MST device %s maps to non-RDMA interface %s", path, device.Net)
 		}
 	}
 	return nil
+}
+
+// currentRDMAMACs returns the MACs of the RDMA NICs this run works with:
+// confirmed bindings when available, otherwise the planned MACs.
+func (a *App) currentRDMAMACs() []string {
+	out := map[string]bool{}
+	for _, binding := range a.confirmedInterfaceBindings {
+		if binding.Kind != "rdma" {
+			continue
+		}
+		if mac := strings.ToLower(strings.TrimSpace(binding.MAC)); mac != "" {
+			out[mac] = true
+		}
+	}
+	if len(out) == 0 {
+		for _, item := range a.Machine.RDMA {
+			if mac := strings.ToLower(strings.TrimSpace(item.MAC)); mac != "" {
+				out[mac] = true
+			}
+		}
+	}
+	macs := make([]string, 0, len(out))
+	for mac := range out {
+		macs = append(macs, mac)
+	}
+	sort.Strings(macs)
+	return macs
+}
+
+func (a *App) rdmaMACPCISet(macs []string) (map[string]bool, error) {
+	deviceByMAC, err := a.netDeviceByMAC()
+	if err != nil {
+		return nil, fmt.Errorf("cannot map RDMA MACs to PCI addresses: %w", err)
+	}
+	out := map[string]bool{}
+	for _, mac := range macs {
+		device, ok := deviceByMAC[strings.ToLower(strings.TrimSpace(mac))]
+		if !ok {
+			return nil, fmt.Errorf("confirmed RDMA MAC %s is not present on this machine; re-run the NIC binding review", mac)
+		}
+		addPCI(out, device.PCI)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("confirmed RDMA MACs do not map to any PCI address")
+	}
+	return out, nil
 }
 
 func (a *App) saveMSTSelection(devices []mstDevice) error {
@@ -349,15 +421,16 @@ func (a *App) saveMSTSelection(devices []mstDevice) error {
 		return nil
 	}
 	selection := mstSelection{
-		SchemaVersion:  2,
+		SchemaVersion:  3,
 		RDMAInterfaces: a.currentRDMAInterfaceNames(),
+		RDMAMACs:       a.currentRDMAMACs(),
 		Devices:        normalizeMSTDevicesForSelection(devices),
 	}
 	data, err := json.MarshalIndent(selection, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode MST selection: %w", err)
 	}
-	return a.writeManagedFile(mstSelectionFile, string(data)+"\n", 0o644)
+	return a.writeManagedFile(mstSelectionFile, string(data)+"\n", 0o600)
 }
 
 func (a *App) confirmMSTDevices(candidates []mstDevice) ([]mstDevice, error) {
@@ -365,9 +438,7 @@ func (a *App) confirmMSTDevices(candidates []mstDevice) ([]mstDevice, error) {
 		if a.InteractiveDryRunReview {
 			tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 			if err != nil {
-				selected := defaultMSTSelection(candidates)
-				a.logf("skip interactive dry-run MST device review: /dev/tty is not available; using default MST selection: %s", describeMSTDevices(selected))
-				return selected, nil
+				return nil, fmt.Errorf("dry-run MST device review was requested but /dev/tty is not available; run from an interactive terminal or drop --interactive-review: %w", err)
 			}
 			defer tty.Close()
 			return runMSTDeviceReview(tty, candidates)
@@ -378,9 +449,9 @@ func (a *App) confirmMSTDevices(candidates []mstDevice) ([]mstDevice, error) {
 	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
-		selected := defaultMSTSelection(candidates)
-		a.logf("skip interactive MST device review: /dev/tty is not available; using default MST selection: %s", describeMSTDevices(selected))
-		return selected, nil
+		// Silently selecting every device could write mlxconfig settings to a
+		// management NIC, so a non-interactive run must fail instead.
+		return nil, fmt.Errorf("MST device review requires an interactive terminal; run from an interactive session, or set mlxconfig.device_glob in the bundle to select the devices explicitly: %w", err)
 	}
 	defer tty.Close()
 	return runMSTDeviceReview(tty, candidates)
@@ -415,7 +486,7 @@ func runMSTDeviceReview(tty *os.File, candidates []mstDevice) ([]mstDevice, erro
 		return nil, errors.New("MST device review returned unexpected model")
 	}
 	if model.aborted {
-		return nil, errors.New("MST device review aborted")
+		return nil, fmt.Errorf("%w: MST device review aborted", ErrUserCanceled)
 	}
 	return selectedMSTDevices(&review), nil
 }

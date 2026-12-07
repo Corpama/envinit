@@ -917,6 +917,7 @@ func (m *inventoryTableModel) initialize(values map[string]string, slots int, ch
 	working := &inventory.TemplateTable{
 		Header:   append([]string(nil), m.table.Header...),
 		Warnings: append([]string(nil), m.table.Warnings...),
+		Legacy:   m.table.Legacy,
 	}
 	working.Rows = make([][]string, len(m.table.Rows))
 	for row, cells := range m.table.Rows {
@@ -925,8 +926,9 @@ func (m *inventoryTableModel) initialize(values map[string]string, slots int, ch
 	// Initialization values are also the shared management-network settings.
 	// Apply an explicit change to existing rows before validation so changing a
 	// shared prefix/gateway or renaming a target is reflected by every machine.
+	kept := 0
 	if isLinkedManagementInitializationField(changed) {
-		m.linkManagementInitialization(working, values)
+		kept = m.linkManagementInitialization(working, values)
 	}
 	table, err := configure.InitializeInventory(m.bundle, working, values, slots)
 	if err != nil {
@@ -940,36 +942,48 @@ func (m *inventoryTableModel) initialize(values map[string]string, slots int, ch
 	*m.table = *table
 	m.initial = values
 	m.rebuildItems()
-	m.status = "初始化已应用：补齐表头及空字段；本次新增机器使用这些初始值。Ctrl+S 预览。"
+	m.status = "初始化已应用：补齐表头及空字段；已填写的单元格保持不变。本次新增机器使用这些初始值。Ctrl+S 预览。"
+	if kept > 0 {
+		m.status = fmt.Sprintf("初始化已应用：只补齐了空字段，%d 个已填写的共享管理网单元格保持原值（需要统一请手工修改）。Ctrl+S 预览。", kept)
+	}
 	return true
 }
 
-func (m *inventoryTableModel) linkManagementInitialization(table *inventory.TemplateTable, values map[string]string) {
+// linkManagementInitialization fills the shared management fields into the rows
+// that leave them empty. A machine that already has its own gateway, prefix or
+// target name keeps it: overwriting every row silently replaced per-machine
+// planning with one shared value. It returns how many filled cells were kept.
+func (m *inventoryTableModel) linkManagementInitialization(table *inventory.TemplateTable, values map[string]string) int {
 	fields := []string{"mgmt_mode", "mgmt_target_name", "mgmt_prefix", "mgmt_gateway"}
 	columns := make(map[string]int, len(fields))
 	for _, field := range fields {
 		columns[field] = columnIndex(table, field)
 	}
 	mode := strings.ToLower(strings.TrimSpace(values["mgmt_mode"]))
+	kept := 0
+	fill := func(row []string, column int, value string) {
+		if column < 0 || column >= len(row) || value == "" {
+			return
+		}
+		if strings.TrimSpace(row[column]) != "" {
+			kept++
+			return
+		}
+		row[column] = value
+	}
 	for row := range table.Rows {
 		for _, field := range fields {
-			column := columns[field]
-			if column < 0 {
-				continue
-			}
 			value := strings.TrimSpace(values[field])
 			if field == "mgmt_mode" {
 				value = mode
 			}
-			table.Rows[row][column] = value
+			fill(table.Rows[row], columns[field], value)
 		}
 		if mode == "single" {
-			target := strings.TrimSpace(values["mgmt_target_name"])
-			if ifaceColumn := columnIndex(table, "mgmt_iface1"); ifaceColumn >= 0 {
-				table.Rows[row][ifaceColumn] = target
-			}
+			fill(table.Rows[row], columnIndex(table, "mgmt_iface1"), strings.TrimSpace(values["mgmt_target_name"]))
 		}
 	}
+	return kept
 }
 
 func isLinkedManagementInitializationField(field string) bool {

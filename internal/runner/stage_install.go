@@ -133,6 +133,8 @@ func offlineRepoEnabled(repo spec.OfflineAPTConfig) bool {
 }
 
 func (a *App) prepareOfflineRepoMaterials(repo spec.OfflineAPTConfig) error {
+	// copyMaterial applies the alternate-root rule to the source, so the path
+	// stays unrooted here.
 	source := strings.TrimSpace(repo.MaterialPath)
 	target := strings.TrimSpace(repo.CopyTo)
 	if source == "" || target == "" {
@@ -142,7 +144,7 @@ func (a *App) prepareOfflineRepoMaterials(repo spec.OfflineAPTConfig) error {
 }
 
 func (a *App) runOFEDStage() error {
-	archive := strings.TrimSpace(a.Bundle.Artifacts.OFEDArchive)
+	archive := a.resolvePath(a.Bundle.Artifacts.OFEDArchive)
 	if archive == "" {
 		a.logf("skip ofed: ofed_archive not configured")
 		return nil
@@ -154,7 +156,7 @@ func (a *App) runOFEDStage() error {
 		return err
 	}
 
-	extractDir := filepath.Join(a.Bundle.Artifacts.WorkDir, "ofed-"+a.now().Format("20060102-150405"))
+	extractDir := a.resolvePath(filepath.Join(a.Bundle.Artifacts.WorkDir, "ofed-"+a.now().Format("20060102-150405")))
 	if !a.DryRun {
 		if err := os.MkdirAll(extractDir, 0o755); err != nil {
 			return fmt.Errorf("create ofed work dir: %w", err)
@@ -288,7 +290,7 @@ func (a *App) missingOFEDPrerequisitePackages(packages []string) ([]string, erro
 }
 
 func (a *App) runXREStage() error {
-	installer := strings.TrimSpace(a.Bundle.Artifacts.XREInstaller)
+	installer := a.resolvePath(a.Bundle.Artifacts.XREInstaller)
 	if installer == "" {
 		a.logf("skip xre: xre_installer not configured")
 		return nil
@@ -308,8 +310,10 @@ func (a *App) runXREStage() error {
 	if err := a.runCmd("", env, "bash", args...); err != nil {
 		return err
 	}
+	// Verification after the installer: a missing /proc/kunlun/version means the
+	// driver did not load, so the stage must fail instead of continuing.
 	if err := a.runCmdAllowFailure("", nil, "bash", "-lc", `cat /proc/kunlun/version | grep KUNLUN | awk '{print $10}'`); err != nil {
-		return err
+		return fmt.Errorf("xre driver verification failed (/proc/kunlun/version): %w", err)
 	}
 	if err := a.runCmd("", nil, "sleep", "10"); err != nil {
 		return err
@@ -383,7 +387,7 @@ func renderP800VDKunlunModprobe() string {
 }
 
 func (a *App) runXDRStage() error {
-	archive := strings.TrimSpace(a.Bundle.Artifacts.XDRArchive)
+	archive := a.resolvePath(a.Bundle.Artifacts.XDRArchive)
 	if archive == "" {
 		a.logf("skip xdr: xdr_archive not configured")
 		return nil
@@ -393,7 +397,7 @@ func (a *App) runXDRStage() error {
 	if err != nil {
 		return err
 	}
-	extractDir := filepath.Join(a.Bundle.Artifacts.WorkDir, "xdr-"+a.now().Format("20060102-150405"))
+	extractDir := a.resolvePath(filepath.Join(a.Bundle.Artifacts.WorkDir, "xdr-"+a.now().Format("20060102-150405")))
 	if !a.DryRun {
 		if err := os.MkdirAll(extractDir, 0o755); err != nil {
 			return fmt.Errorf("create xdr work dir: %w", err)
@@ -427,10 +431,18 @@ func (a *App) runXDRStage() error {
 	if err := a.runCmd(buildDir, env, "./install.sh"); err != nil {
 		return err
 	}
+	// Verification after the installer: a missing /proc/xdr/version means the
+	// driver did not load, so the stage must fail instead of continuing.
 	if err := a.runCmdAllowFailure("", nil, "cat", "/proc/xdr/version"); err != nil {
-		return err
+		return fmt.Errorf("xdr driver verification failed (/proc/xdr/version): %w", err)
 	}
-	return a.runCmdAllowFailure("", nil, "bash", "-lc", `dmesg -T | grep 'XDR disabled'`)
+	// grep exits non-zero when the message is absent, which is the good case.
+	if err := a.runCmdAllowFailure("", nil, "bash", "-lc", `dmesg -T | grep 'XDR disabled'`); err != nil {
+		a.logf("xdr status: no 'XDR disabled' message in dmesg")
+		return nil
+	}
+	a.logf("warning: dmesg reports 'XDR disabled'; inspect the XDR driver state")
+	return nil
 }
 
 func (a *App) refreshInitramfs() error {
@@ -444,12 +456,12 @@ func (a *App) refreshInitramfs() error {
 }
 
 func (a *App) runFirmwareStage() error {
-	archive := strings.TrimSpace(a.Bundle.Artifacts.FirmwareArchive)
+	archive := a.resolvePath(a.Bundle.Artifacts.FirmwareArchive)
 	if archive == "" {
 		a.logf("skip firmware: firmware_archive not configured")
 		return nil
 	}
-	extractDir := filepath.Join(a.Bundle.Artifacts.WorkDir, "firmware-"+a.now().Format("20060102-150405"))
+	extractDir := a.resolvePath(filepath.Join(a.Bundle.Artifacts.WorkDir, "firmware-"+a.now().Format("20060102-150405")))
 	if !a.DryRun {
 		if err := os.MkdirAll(extractDir, 0o755); err != nil {
 			return fmt.Errorf("create firmware work dir: %w", err)
@@ -470,7 +482,7 @@ func (a *App) runContainerStage() error {
 		a.logf("skip container: no container packages configured")
 		return nil
 	}
-	return a.installLocalPackages(a.Bundle.Artifacts.ContainerPackages)
+	return a.installLocalPackages(a.resolvePaths(a.Bundle.Artifacts.ContainerPackages))
 }
 
 func (a *App) localPackageInstallDescription(packages []string) string {
@@ -513,10 +525,8 @@ func (a *App) runMlxConfigStage() error {
 		a.logf("skip mlxconfig: no settings configured")
 		return nil
 	}
-	if a.canConfirmNICBindingsForStandaloneStage() {
-		if _, err := a.confirmedNICBindings(); err != nil {
-			return err
-		}
+	if !a.nicBindingReviewRequired() {
+		a.logf("skip NIC binding review, selected interface file, and rdma.service restart: the network stage is not selected")
 	}
 	if err := a.runCmd("", nil, "mst", "start"); err != nil {
 		return err
@@ -557,13 +567,14 @@ func (a *App) runMlxConfigStage() error {
 }
 
 func (a *App) runSysctlStage() error {
-	if a.canConfirmNICBindingsForStandaloneStage() {
-		if _, err := a.confirmedNICBindings(); err != nil {
-			return err
-		}
+	if !a.nicBindingReviewRequired() {
+		a.logf("skip NIC binding review: the network stage is not selected")
 	}
 	if err := a.ensureSysctlSettings(); err != nil {
 		return err
+	}
+	if a.networkApplyDeferredMode() {
+		return a.finalizeDeferredSysctl()
 	}
 	return a.applyOwnedSysctl()
 }

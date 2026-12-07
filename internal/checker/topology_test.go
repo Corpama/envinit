@@ -58,7 +58,7 @@ func TestParseDirectIBDeviceHeadersWithoutNICLegend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse direct IB device topology: %v", err)
 	}
-	groups, assignments, err := assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{
+	groups, assignments, _, err := assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{
 		{IBDevice: "mlx5_1"},
 		{IBDevice: "mlx5_2"},
 		{IBDevice: "mlx5_3"},
@@ -131,8 +131,8 @@ func TestParseAndAssignXPUOffsetsByTopology(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse topology: %v", err)
 	}
-	groups, assignments, err := assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{
-		{IBDevice: "mlx5_1", XPUOffsets: []string{"legacy-wrong-value"}},
+	groups, assignments, _, err := assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{
+		{IBDevice: "mlx5_1"},
 		{IBDevice: "mlx5_2"},
 		{IBDevice: "mlx5_3"},
 		{IBDevice: "mlx5_4"},
@@ -157,12 +157,80 @@ func TestParseAndAssignXPUOffsetsByTopology(t *testing.T) {
 	}
 }
 
+func TestAssignXPUOffsetsKeepsManuallyConfiguredOffsets(t *testing.T) {
+	topology, err := parseXPUTopology(sampleXPUTopology)
+	if err != nil {
+		t.Fatalf("parse topology: %v", err)
+	}
+	manual := []string{xdrMmapOffsetForXPU(0), xdrMmapOffsetForXPU(1)}
+	groups, assignments, warnings, err := assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{
+		{IBDevice: "mlx5_1", XPUOffsets: manual},
+		{IBDevice: "mlx5_2"},
+		{IBDevice: "mlx5_3"},
+		{IBDevice: "mlx5_4"},
+	}, topology)
+	if err != nil {
+		t.Fatalf("assign topology: %v", err)
+	}
+	if !reflect.DeepEqual(groups[0].XPUOffsets, manual) {
+		t.Fatalf("manually configured offsets must survive a real run: %#v", groups[0].XPUOffsets)
+	}
+	if len(assignments[0]) != 0 {
+		t.Fatalf("a manual group must not also receive topology-derived XPUs: %#v", assignments[0])
+	}
+	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, "\n"), "manually configured xpu_offsets") {
+		t.Fatalf("expected a warning about kept manual offsets, got %#v", warnings)
+	}
+	// The remaining XPUs still have to be distributed over the other groups.
+	if len(assignments[1])+len(assignments[2])+len(assignments[3]) != 6 {
+		t.Fatalf("remaining XPUs were not assigned: %#v", assignments)
+	}
+}
+
+func TestAssignXPUOffsetsRejectsUnrecognizedLinkClass(t *testing.T) {
+	output := strings.Replace(sampleXPUTopology, "XPU0    X    XL   XL   XL   SYS  SYS  SYS  SYS  NODE PIX  NODE SYS  SYS", "XPU0    X    XL   XL   XL   SYS  SYS  SYS  SYS  NODE MYSTERY NODE SYS SYS", 1)
+	topology, err := parseXPUTopology(output)
+	if err != nil {
+		t.Fatalf("parse topology: %v", err)
+	}
+	_, _, _, err = assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{{IBDevice: "mlx5_1"}}, topology)
+	if err == nil || !strings.Contains(err.Error(), "not a recognized topology link class") {
+		t.Fatalf("expected an unrecognized link class error, got %v", err)
+	}
+}
+
+func TestAssignXPUOffsetsAssignsTiedXPUToOneGroupOnly(t *testing.T) {
+	topology := xpuTopology{
+		NICDevices: map[string]string{"NIC0": "mlx5_0", "NIC1": "mlx5_1"},
+		Links: map[int]map[string]string{
+			0: {"NIC0": "PIX", "NIC1": "PIX"},
+			1: {"NIC0": "SYS", "NIC1": "PIX"},
+		},
+	}
+	groups, assignments, warnings, err := assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{
+		{IBDevice: "mlx5_0"},
+		{IBDevice: "mlx5_1"},
+	}, topology)
+	if err != nil {
+		t.Fatalf("assign topology: %v", err)
+	}
+	if len(assignments[0]) != 1 || len(assignments[1]) != 1 {
+		t.Fatalf("the tied XPU must go to exactly one group and the other XPU to the other: %#v", assignments)
+	}
+	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, "\n"), "equally close") {
+		t.Fatalf("expected a tie warning, got %#v", warnings)
+	}
+	if len(groups[0].XPUOffsets) != 1 || len(groups[1].XPUOffsets) != 1 {
+		t.Fatalf("a tied XPU must produce exactly one offset: %#v", groups)
+	}
+}
+
 func TestAssignXPUOffsetsUsesOnlyParticipatingNICs(t *testing.T) {
 	topology, err := parseXPUTopology(sampleXPUTopology)
 	if err != nil {
 		t.Fatalf("parse topology: %v", err)
 	}
-	groups, assignments, err := assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{{IBDevice: "mlx5_0"}}, topology)
+	groups, assignments, _, err := assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{{IBDevice: "mlx5_0"}}, topology)
 	if err != nil {
 		t.Fatalf("assign topology: %v", err)
 	}
@@ -176,7 +244,7 @@ func TestAssignXPUOffsetsRejectsNICMissingFromLegend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse topology: %v", err)
 	}
-	_, _, err = assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{{IBDevice: "mlx5_99"}}, topology)
+	_, _, _, err = assignXPUOffsetsByTopology([]spec.CheckRDMAGroup{{IBDevice: "mlx5_99"}}, topology)
 	if err == nil {
 		t.Fatal("expected missing NIC legend error")
 	}
@@ -220,7 +288,7 @@ func TestAssignXPUOffsetsSupportsEightNICs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse eight-NIC topology: %v", err)
 	}
-	resolved, assignments, err := assignXPUOffsetsByTopology(groups, topology)
+	resolved, assignments, _, err := assignXPUOffsetsByTopology(groups, topology)
 	if err != nil {
 		t.Fatalf("assign eight-NIC topology: %v", err)
 	}

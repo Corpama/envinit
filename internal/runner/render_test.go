@@ -1465,7 +1465,9 @@ func TestNewHonorsExplicitSecondManagementInterfaceWhenBundleDefaultsToSingle(t 
 
 func TestPrepareOfflineRepoMaterialsCopiesDirectory(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(t.TempDir(), "repo")
+	// Bundle paths are absolute paths on the machine being configured, so an
+	// alternate-root run reads the material from inside that root.
+	source := filepath.Join(root, "materials", "repo")
 	if err := os.MkdirAll(filepath.Join(source, "dists"), 0o755); err != nil {
 		t.Fatalf("mkdir source repo: %v", err)
 	}
@@ -1476,7 +1478,7 @@ func TestPrepareOfflineRepoMaterialsCopiesDirectory(t *testing.T) {
 		Root: root,
 		Bundle: spec.Bundle{
 			OfflineRepo: spec.OfflineAPTConfig{
-				MaterialPath: source,
+				MaterialPath: "/materials/repo",
 				CopyTo:       "/opt/repo",
 			},
 		},
@@ -1497,7 +1499,7 @@ func TestPrepareOfflineRepoMaterialsCopiesDirectory(t *testing.T) {
 
 func TestPrepareOfflineRepoMaterialsSkipsUnchangedDirectory(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(t.TempDir(), "repo")
+	source := filepath.Join(root, "materials", "repo")
 	if err := os.MkdirAll(filepath.Join(source, "dists"), 0o755); err != nil {
 		t.Fatalf("mkdir source repo: %v", err)
 	}
@@ -1508,7 +1510,7 @@ func TestPrepareOfflineRepoMaterialsSkipsUnchangedDirectory(t *testing.T) {
 		Root: root,
 		Bundle: spec.Bundle{
 			OfflineRepo: spec.OfflineAPTConfig{
-				MaterialPath: source,
+				MaterialPath: "/materials/repo",
 				CopyTo:       "/opt/repo",
 			},
 		},
@@ -1531,7 +1533,7 @@ func TestPrepareOfflineRepoMaterialsSkipsUnchangedDirectory(t *testing.T) {
 
 func TestAPTStagePreparesOfflineRepoBeforePackageCheckAndInstall(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(t.TempDir(), "repo")
+	source := filepath.Join(root, "materials", "repo")
 	if err := os.MkdirAll(source, 0o755); err != nil {
 		t.Fatalf("mkdir source repo: %v", err)
 	}
@@ -1554,7 +1556,7 @@ func TestAPTStagePreparesOfflineRepoBeforePackageCheckAndInstall(t *testing.T) {
 			Platform: spec.PlatformConfig{PackageManager: "apt", KernelHeadersPackage: "none"},
 			OfflineRepo: spec.OfflineAPTConfig{
 				Enabled:      true,
-				MaterialPath: source,
+				MaterialPath: "/materials/repo",
 				CopyTo:       "/opt/repo",
 				TargetFile:   "/etc/apt/sources.list.d/kunlun-offline.list",
 				Entries:      []string{"deb [trusted=yes] file:/opt/repo stable main"},
@@ -1750,6 +1752,7 @@ func TestRequiredPackagesUseYumKernelDevel(t *testing.T) {
 }
 
 func TestDescribeYumAndNetworkManagerActions(t *testing.T) {
+	enabledFlag := true
 	binDir := t.TempDir()
 	uname := filepath.Join(binDir, "uname")
 	if err := os.WriteFile(uname, []byte("#!/bin/sh\nprintf '3.10.0-1160.el7.x86_64\\n'\n"), 0o755); err != nil {
@@ -1764,7 +1767,8 @@ func TestDescribeYumAndNetworkManagerActions(t *testing.T) {
 			NetworkBackend: "networkmanager",
 		},
 		Defaults: spec.Defaults{
-			BackupExistingNetwork: true,
+			BackupExistingNetwork:   true,
+			ApplyNetworkImmediately: &enabledFlag,
 		},
 		OfflineRepo: spec.OfflineAPTConfig{
 			Enabled:    true,
@@ -1871,11 +1875,13 @@ func TestAutoNetworkBackendUsesNetworkManagerWhenActive(t *testing.T) {
 }
 
 func TestDescribeLegacyNetworkActions(t *testing.T) {
+	enabled := true
 	app := &App{
 		Bundle: spec.Bundle{
 			Platform: spec.PlatformConfig{
 				NetworkBackend: "network",
 			},
+			Defaults: spec.Defaults{ApplyNetworkImmediately: &enabled},
 		},
 		Machine: spec.MachineConfig{
 			HostID:        "node01",
@@ -2047,12 +2053,14 @@ func TestNetworkBeforeUdevRenamesAndAppliesBeforePersistentRules(t *testing.T) {
 	mustWriteNetDeviceWithSpeed(t, root, "rdma0", "aa:bb:cc:dd:ee:11", "0000:40:00.0", "mlx5_core", 0, "p0", 400000)
 
 	var output strings.Builder
+	enabled := true
 	app := &App{
 		Root:   root,
 		DryRun: true,
 		Bundle: spec.Bundle{
 			Defaults: spec.Defaults{
-				RDMAMode: spec.RDMAModeFull,
+				RDMAMode:                spec.RDMAModeFull,
+				ApplyNetworkImmediately: &enabled,
 			},
 		},
 		Machine: spec.MachineConfig{
@@ -2107,13 +2115,15 @@ func TestNetworkStagePersistsUdevWhenPlannedInterfacesAreMissing(t *testing.T) {
 	root := t.TempDir()
 	mustWriteNetDevice(t, root, "eno1", "aa:bb:cc:dd:ee:01", "0000:20:00.0", "ixgbe", 0, "p0")
 
+	enabled := true
 	var output strings.Builder
 	app := &App{
 		Root:   root,
 		DryRun: true,
 		Bundle: spec.Bundle{
 			Defaults: spec.Defaults{
-				RDMAMode: spec.RDMAModeOff,
+				RDMAMode:                spec.RDMAModeOff,
+				ApplyNetworkImmediately: &enabled,
 			},
 		},
 		Machine: spec.MachineConfig{
@@ -2244,10 +2254,12 @@ func TestRunPostStageRestartsPostBootService(t *testing.T) {
 }
 
 func TestPostPowerActionSupportsHardOff(t *testing.T) {
+	confirm := false
 	app := &App{
 		Bundle: spec.Bundle{
 			PostPowerAction: spec.PostPowerAction{
-				Action: "off",
+				Action:  "off",
+				Confirm: &confirm,
 			},
 		},
 	}
@@ -2257,6 +2269,22 @@ func TestPostPowerActionSupportsHardOff(t *testing.T) {
 	}
 	if got.Action != "off" || got.Confirm {
 		t.Fatalf("unexpected post power action: %#v", got)
+	}
+}
+
+func TestPostPowerActionDefaultsToConfirmation(t *testing.T) {
+	app := &App{
+		Bundle: spec.Bundle{
+			PostPowerAction: spec.PostPowerAction{Action: "off"},
+		},
+		Output: ioDiscard{},
+	}
+	got, err := app.postPowerAction()
+	if err != nil {
+		t.Fatalf("post power action: %v", err)
+	}
+	if got.Action != "off" || !got.Confirm {
+		t.Fatalf("an explicitly planned power action must ask for confirmation by default: %#v", got)
 	}
 }
 
@@ -2270,7 +2298,7 @@ func TestApplyRejectsAlternateRootOutsideDryRun(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected alternate-root apply to fail")
 	}
-	if !strings.Contains(err.Error(), "does not support --root") {
+	if !strings.Contains(err.Error(), "does not support an alternate filesystem root") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -2333,18 +2361,22 @@ func TestInstallPostPackagesPreservesBundleOrder(t *testing.T) {
 }
 
 func TestRunPostStageRunsCopyAndCommandsAfterRDMABootService(t *testing.T) {
-	source := filepath.Join(t.TempDir(), "agent.service")
+	root := t.TempDir()
+	source := filepath.Join(root, "materials", "agent.service")
+	if err := os.MkdirAll(filepath.Dir(source), 0o755); err != nil {
+		t.Fatalf("mkdir post copy source dir: %v", err)
+	}
 	if err := os.WriteFile(source, []byte("[Service]\nExecStart=/bin/true\n"), 0o644); err != nil {
 		t.Fatalf("write post copy source: %v", err)
 	}
 
 	var output strings.Builder
 	app := &App{
-		Root:   t.TempDir(),
+		Root:   root,
 		DryRun: true,
 		Bundle: spec.Bundle{
 			PostTasks: []spec.PostTask{
-				{Type: "copy", Source: source, Target: "/etc/systemd/system/agent.service"},
+				{Type: "copy", Source: "/materials/agent.service", Target: "/etc/systemd/system/agent.service"},
 				{Type: "cmd", Command: "systemctl daemon-reload"},
 			},
 			PostPowerAction: spec.PostPowerAction{
@@ -2382,7 +2414,10 @@ func TestRunPostTasksSupportsFilesystemAndCommandTasks(t *testing.T) {
 	t.Setenv("PATH", binDir)
 
 	root := t.TempDir()
-	source := filepath.Join(t.TempDir(), "agent.service")
+	source := filepath.Join(root, "materials", "agent.service")
+	if err := os.MkdirAll(filepath.Dir(source), 0o755); err != nil {
+		t.Fatalf("mkdir post task source dir: %v", err)
+	}
 	if err := os.WriteFile(source, []byte("[Service]\nExecStart=/bin/true\n"), 0o600); err != nil {
 		t.Fatalf("write post task source: %v", err)
 	}
@@ -2399,9 +2434,9 @@ func TestRunPostTasksSupportsFilesystemAndCommandTasks(t *testing.T) {
 		Bundle: spec.Bundle{
 			PostTasks: []spec.PostTask{
 				{Type: "mkdir", Path: "/opt/playbook", Mode: "0750"},
-				{Type: "copy", Source: source, Target: "/opt/playbook/agent.service", Mode: "0644"},
-				{Type: "mv", Source: "/opt/playbook/agent.service", Target: "/etc/systemd/system/agent.service"},
-				{Type: "rm", Path: "/opt/playbook/remove-me"},
+				{Type: "copy", Source: "/materials/agent.service", Target: "/opt/playbook/agent.service", Mode: "0644"},
+				{Type: "mv", Source: "/opt/playbook/agent.service", Target: "/etc/systemd/system/agent.service", AllowDangerous: true},
+				{Type: "rm", Path: "/opt/playbook/remove-me", AllowDangerous: true},
 				{Type: "cmd", Command: "systemctl daemon-reload && systemctl enable agent.service"},
 			},
 		},
@@ -2847,12 +2882,13 @@ func TestPersistSelectedRDMAInterfacesWritesConfirmedBindings(t *testing.T) {
 	}
 }
 
-func TestSysctlStageConfirmsNICBindingsWhenRunStandalone(t *testing.T) {
+func TestSysctlStageSkipsNICBindingReviewWhenRunStandalone(t *testing.T) {
 	root := t.TempDir()
 	mustWriteNetDeviceWithSpeed(t, root, "rdma400", "aa:bb:cc:dd:ee:40", "0000:40:00.0", "mlx5_core", 0, "p0", 400000)
 	app := &App{
 		Root:   root,
 		DryRun: true,
+		Stages: map[string]bool{"sysctl": true},
 		Bundle: spec.Bundle{
 			Defaults: spec.Defaults{RDMAMode: spec.RDMAModeFull},
 		},
@@ -2864,11 +2900,14 @@ func TestSysctlStageConfirmsNICBindingsWhenRunStandalone(t *testing.T) {
 	if err := app.runSysctlStage(); err != nil {
 		t.Fatalf("run sysctl stage: %v", err)
 	}
-	if !app.interfaceBindingsConfirmed {
-		t.Fatal("expected sysctl stage to confirm NIC bindings")
+	if app.interfaceBindingsConfirmed {
+		t.Fatal("a standalone sysctl run must not review or confirm NIC bindings")
 	}
-	if app.Machine.RDMA[0].MAC != "aa:bb:cc:dd:ee:40" {
-		t.Fatalf("expected confirmed RDMA MAC to be synced, got %#v", app.Machine.RDMA)
+	if app.Machine.RDMA[0].MAC != "" {
+		t.Fatalf("a standalone sysctl run must not write physical NICs back into the plan: %#v", app.Machine.RDMA)
+	}
+	if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(rdmaSelectedFile, "/"))); !os.IsNotExist(err) {
+		t.Fatalf("a standalone sysctl run must not write the selected interface file: %v", err)
 	}
 }
 
@@ -3847,9 +3886,8 @@ func TestPlanIgnoresPersistedMSTSelection(t *testing.T) {
 
 	var output strings.Builder
 	app := &App{
-		Root:                    root,
-		DryRun:                  true,
-		InteractiveDryRunReview: true,
+		Root:   root,
+		DryRun: true,
 		Bundle: spec.Bundle{
 			MlxConfig: spec.MlxConfig{Settings: map[string]string{"LINK_TYPE_P1": "2"}},
 		},
@@ -3870,6 +3908,7 @@ func TestPlanIgnoresPersistedMSTSelection(t *testing.T) {
 
 func TestDescribeIncludesDetailedStageActions(t *testing.T) {
 	confirm := true
+	enabled := true
 	bundle := spec.Bundle{
 		PostPowerAction: spec.PostPowerAction{
 			Action:  "soft",
@@ -3884,7 +3923,8 @@ func TestDescribeIncludesDetailedStageActions(t *testing.T) {
 			{Type: "cmd", Command: "systemctl daemon-reload"},
 		},
 		Defaults: spec.Defaults{
-			BackupExistingNetplan: true,
+			BackupExistingNetplan:   true,
+			ApplyNetworkImmediately: &enabled,
 		},
 	}
 	bundle.ApplyDefaults()
@@ -3976,8 +4016,8 @@ func TestEnableRoCEAdaptiveRoutingIsBestEffort(t *testing.T) {
 		Output: &output,
 	}
 	app.enableRoCEAdaptiveRouting()
-	if !strings.Contains(output.String(), "non-fatal command failed") {
-		t.Fatalf("expected non-fatal mlxreg failure log, got:\n%s", output.String())
+	if !strings.Contains(output.String(), "command failed: mlxreg") {
+		t.Fatalf("expected the best-effort mlxreg failure to be logged, got:\n%s", output.String())
 	}
 }
 

@@ -26,7 +26,7 @@ func TestApplyProgressResumesFromFailedStage(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "next apply will retry this stage") {
 		t.Fatalf("expected saved failure, got %v", err)
 	}
-	wantFirst := []string{"software", "ofed", "network", "xre", "xdr"}
+	wantFirst := []string{"hostname", "software", "ofed", "network", "xre", "xdr"}
 	if !reflect.DeepEqual(firstRun, wantFirst) {
 		t.Fatalf("unexpected first run: got %v want %v", firstRun, wantFirst)
 	}
@@ -42,7 +42,7 @@ func TestApplyProgressResumesFromFailedStage(t *testing.T) {
 	if progress.CurrentStage != "xdr" || progress.LastError != "simulated xdr failure" {
 		t.Fatalf("unexpected failed progress: %#v", progress)
 	}
-	if want := []string{"software", "ofed", "network", "xre"}; !reflect.DeepEqual(progress.CompletedStages, want) {
+	if want := []string{"hostname", "software", "ofed", "network", "xre"}; !reflect.DeepEqual(progress.CompletedStages, want) {
 		t.Fatalf("unexpected completed stages: got %v want %v", progress.CompletedStages, want)
 	}
 
@@ -99,8 +99,8 @@ func TestApplyProgressConfigurationChangeStartsFromBeginning(t *testing.T) {
 	if err := changed.runSelectedStages(); err == nil {
 		t.Fatal("expected test stop")
 	}
-	if !reflect.DeepEqual(ran, []string{"software"}) {
-		t.Fatalf("configuration change did not restart from software: %v", ran)
+	if !reflect.DeepEqual(ran, []string{"hostname"}) {
+		t.Fatalf("configuration change did not restart from the first stage: %v", ran)
 	}
 }
 

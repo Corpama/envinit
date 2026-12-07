@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"envinit/internal/spec"
 )
 
 func (a *App) Describe() (string, error) {
@@ -79,6 +81,11 @@ func (a *App) describeStageActions() (map[string][]string, error) {
 
 func (a *App) describeStage(stage string) ([]string, error) {
 	switch stage {
+	case "hostname":
+		if line := a.describeHostnameAction(); line != "" {
+			return []string{line}, nil
+		}
+		return []string{"skip hostname: no hostname is planned for this machine"}, nil
 	case "network":
 		switch a.networkBackend() {
 		case "networkmanager":
@@ -144,7 +151,7 @@ func (a *App) describeStage(stage string) ([]string, error) {
 		lines := []string{}
 		if offlineRepoEnabled(a.offlineRepoConfig()) {
 			if strings.TrimSpace(a.offlineRepoConfig().MaterialPath) != "" && strings.TrimSpace(a.offlineRepoConfig().CopyTo) != "" {
-				lines = append(lines, fmt.Sprintf("copy offline apt materials from %s to %s", a.offlineRepoConfig().MaterialPath, a.offlineRepoConfig().CopyTo))
+				lines = append(lines, fmt.Sprintf("copy offline apt materials from %s to %s", a.resolvePath(a.offlineRepoConfig().MaterialPath), a.offlineRepoConfig().CopyTo))
 			}
 			if a.Bundle.DisableExistingAptSources() {
 				lines = append(lines, fmt.Sprintf("backup existing apt source files except the envinit-managed offline source file under %s", a.Bundle.Defaults.BackupRoot))
@@ -188,12 +195,12 @@ func (a *App) describeStage(stage string) ([]string, error) {
 		if rpm {
 			return append(lines,
 				"verify the OFED RPM package name is doca-host",
-				"run rpm -Uvh --replacepkgs -- "+a.Bundle.Artifacts.OFEDArchive,
+				"run rpm -Uvh --replacepkgs -- "+a.resolvePath(a.Bundle.Artifacts.OFEDArchive),
 				"run yum -y --enablerepo=doca repository-packages doca install doca-ofed",
 			), nil
 		}
 		lines = append(lines,
-			fmt.Sprintf("extract %s into %s", a.Bundle.Artifacts.OFEDArchive, filepath.Join(a.Bundle.Artifacts.WorkDir, "ofed-<timestamp>")),
+			fmt.Sprintf("extract %s into %s", a.resolvePath(a.Bundle.Artifacts.OFEDArchive), a.resolvePath(filepath.Join(a.Bundle.Artifacts.WorkDir, "ofed-<timestamp>"))),
 			fmt.Sprintf("run ./mlnxofedinstall --without-fw-update --add-kernel-support -k %s --skip-distro-check --force", kernel),
 		)
 		return lines, nil
@@ -209,7 +216,7 @@ func (a *App) describeStage(stage string) ([]string, error) {
 		if value, err := a.unameR(); err == nil && strings.TrimSpace(value) != "" {
 			unameR = value
 		}
-		parts := append([]string{"bash", a.Bundle.Artifacts.XREInstaller}, a.Bundle.Artifacts.XREArgs...)
+		parts := append([]string{"bash", a.resolvePath(a.Bundle.Artifacts.XREInstaller)}, a.Bundle.Artifacts.XREArgs...)
 		lines := []string{
 			fmt.Sprintf("run KERNELDIR=%s %s", a.kernelHeadersDir(unameR), strings.Join(parts, " ")),
 			"run cat /proc/kunlun/version | grep KUNLUN | awk '{print $10}'",
@@ -234,7 +241,7 @@ func (a *App) describeStage(stage string) ([]string, error) {
 			unameR = value
 		}
 		return []string{
-			fmt.Sprintf("extract %s into %s", a.Bundle.Artifacts.XDRArchive, filepath.Join(a.Bundle.Artifacts.WorkDir, "xdr-<timestamp>")),
+			fmt.Sprintf("extract %s into %s", a.resolvePath(a.Bundle.Artifacts.XDRArchive), a.resolvePath(filepath.Join(a.Bundle.Artifacts.WorkDir, "xdr-<timestamp>"))),
 			fmt.Sprintf("run KERNELDIR=%s ./build.sh", a.kernelHeadersDir(unameR)),
 			fmt.Sprintf("remove %s if it exists", filepath.Join("/lib/modules", unameR, "extra", "xdr.ko")),
 			"run rmmod xdr if it is loaded",
@@ -249,7 +256,7 @@ func (a *App) describeStage(stage string) ([]string, error) {
 			return []string{"skip: firmware_archive not configured"}, nil
 		}
 		return []string{
-			fmt.Sprintf("extract %s into %s", a.Bundle.Artifacts.FirmwareArchive, filepath.Join(a.Bundle.Artifacts.WorkDir, "firmware-<timestamp>")),
+			fmt.Sprintf("extract %s into %s", a.resolvePath(a.Bundle.Artifacts.FirmwareArchive), a.resolvePath(filepath.Join(a.Bundle.Artifacts.WorkDir, "firmware-<timestamp>"))),
 			"run bash auto_update.sh from the extracted firmware directory",
 		}, nil
 	case "container":
@@ -257,7 +264,7 @@ func (a *App) describeStage(stage string) ([]string, error) {
 			return []string{"skip: no container packages configured"}, nil
 		}
 		return []string{
-			fmt.Sprintf("run %s", a.localPackageInstallDescription(a.Bundle.Artifacts.ContainerPackages)),
+			fmt.Sprintf("run %s", a.localPackageInstallDescription(a.resolvePaths(a.Bundle.Artifacts.ContainerPackages))),
 		}, nil
 	case "mlxconfig":
 		if !a.Bundle.RDMAExists() {
@@ -300,13 +307,13 @@ func (a *App) describeStage(stage string) ([]string, error) {
 	case "kernel":
 		return []string{
 			fmt.Sprintf("ensure %s contains %s", grubFile, strings.Join(requiredKernelCmdline, " ")),
-			"run update-grub when available, otherwise run grub2-mkconfig -o /boot/grub2/grub.cfg",
+			"run update-grub when available, otherwise grub2-mkconfig -o <the boot configuration detected from the boot method (UEFI vendor directory, /boot/grub2/grub.cfg, /boot/grub/grub.cfg)>",
 		}, nil
 	case "post":
 		lines := []string{}
 		postPackages := nonEmpty(a.Bundle.PostPackages)
 		for idx, pkg := range postPackages {
-			lines = append(lines, fmt.Sprintf("install post package %d/%d with %s", idx+1, len(postPackages), a.localPackageInstallDescription([]string{pkg})))
+			lines = append(lines, fmt.Sprintf("install post package %d/%d with %s", idx+1, len(postPackages), a.localPackageInstallDescription(a.resolvePaths([]string{pkg}))))
 		}
 		if a.Bundle.RDMAExists() {
 			lines = append(lines,
@@ -322,6 +329,10 @@ func (a *App) describeStage(stage string) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
+			if spec.IsDangerousPostTaskType(task.Type) {
+				lines = append(lines, "!!! "+line+" - review this path before applying")
+				continue
+			}
 			lines = append(lines, line)
 		}
 		powerAction, err := a.postPowerAction()
@@ -331,10 +342,14 @@ func (a *App) describeStage(stage string) ([]string, error) {
 		if powerAction.Action == "" || powerAction.Action == "none" {
 			return append(lines, "skip final power action: post_power_action is none"), nil
 		}
-		if powerAction.Confirm {
-			return append(lines, fmt.Sprintf("ask for confirmation before running ipmitool power %s", powerAction.Action)), nil
+		hard := ""
+		if isHardPowerAction(a.Bundle.PostPowerAction.Action) {
+			hard = " (hard BMC power cycle: the chassis is cut off immediately, not a graceful reboot)"
 		}
-		return append(lines, fmt.Sprintf("run ipmitool power %s", powerAction.Action)), nil
+		if powerAction.Confirm {
+			return append(lines, fmt.Sprintf("ask for confirmation before running ipmitool power %s%s", powerAction.Action, hard)), nil
+		}
+		return append(lines, fmt.Sprintf("run ipmitool power %s%s", powerAction.Action, hard)), nil
 	default:
 		return nil, fmt.Errorf("unknown stage %q", stage)
 	}
@@ -557,7 +572,7 @@ func (a *App) describeYumStage() ([]string, error) {
 	lines := []string{}
 	if offlineRepoEnabled(repo) {
 		if strings.TrimSpace(repo.MaterialPath) != "" && strings.TrimSpace(repo.CopyTo) != "" {
-			lines = append(lines, fmt.Sprintf("copy offline yum repo materials from %s to %s", repo.MaterialPath, repo.CopyTo))
+			lines = append(lines, fmt.Sprintf("copy offline yum repo materials from %s to %s", a.resolvePath(repo.MaterialPath), repo.CopyTo))
 		}
 		if a.Bundle.DisableExistingRepos() {
 			lines = append(lines, fmt.Sprintf("backup existing yum repo files except the envinit-managed offline repo file under %s", a.Bundle.Defaults.BackupRoot))
@@ -653,7 +668,7 @@ func (a *App) plannedFiles() []string {
 	if (a.Stages["all"] || a.Stages["xre"]) && strings.EqualFold(strings.TrimSpace(a.Bundle.XRE.CardModel), xreCardModelP800) {
 		files = append(files, kunlunModprobeFile)
 	}
-	if a.HostSpecified && strings.TrimSpace(a.Machine.Hostname) != "" {
+	if a.stageEnabled("hostname") && a.HostSpecified && strings.TrimSpace(a.Machine.Hostname) != "" {
 		files = append(files, "/etc/hostname")
 	}
 	if a.Stages["all"] || a.Stages["post"] {

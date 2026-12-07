@@ -250,6 +250,27 @@ func (a *App) preflightNetworkTopology(next networkTopology) error {
 				}
 			}
 		}
+		// The target name must be free, or held by a port this transaction owns
+		// and may therefore move aside. Checking it here keeps an occupied name
+		// from being discovered only after live objects were already retired.
+		if !want.Bond && a.interfaceExists(want.Name) {
+			mac, err := a.readMAC(want.Name)
+			if err != nil {
+				return err
+			}
+			if !strings.EqualFold(mac, want.MAC) {
+				owned := false
+				for _, old := range tx.Old.Topology.Links {
+					if !old.Bond && old.Name == want.Name && strings.EqualFold(old.MAC, mac) {
+						owned = true
+						break
+					}
+				}
+				if !owned {
+					return fmt.Errorf("target interface name %s is occupied by unowned physical port %s; free the name before changing the network", want.Name, mac)
+				}
+			}
+		}
 		if !a.interfaceExists(want.Name) {
 			continue
 		}

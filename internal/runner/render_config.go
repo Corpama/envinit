@@ -304,10 +304,25 @@ func renderRouteScript(item spec.RDMAConfig, routeCIDR string, priority int) str
 	fmt.Fprintf(&b, "BROADCAST=%q\n\n", ipv4Broadcast(item.IP, item.Prefix))
 	b.WriteString("mkdir -p /run/lock\nexec 9>/run/lock/envinit-routes.lock\nflock -x 9\n")
 	b.WriteString("if [ -f /run/envinit-network-changing ] && [ \"${ENVINIT_NETWORK_REPLAY:-0}\" != 1 ]; then exit 0; fi\n")
-	fmt.Fprintf(&b, "if ! ip -o -4 addr show dev \"$DEV\" | awk '{print $4}' | grep -Fxq \"${IP}/%d\"; then\n", item.Prefix)
-	b.WriteString("    echo \"device $DEV no ip address, so add ip address for it\"\n")
-	b.WriteString("    ip addr add \"${IP}/" + strconv.Itoa(item.Prefix) + "\" brd \"$BROADCAST\" dev \"$DEV\"\n")
-	b.WriteString("fi\n\n")
+	fmt.Fprintf(&b, "WANT_ADDR=\"${IP}/%d\"\n", item.Prefix)
+	b.WriteString(`# Drop a stale address for the same IP (for example after the prefix
+# changed) so the new address can be applied instead of aborting the script.
+for existing in $(ip -o -4 addr show dev "$DEV" | awk '{print $4}'); do
+    case "$existing" in
+        "${IP}/"*)
+            if [ "$existing" != "$WANT_ADDR" ]; then
+                echo "device $DEV has $existing; replacing it with $WANT_ADDR"
+                ip addr del "$existing" dev "$DEV"
+            fi
+            ;;
+    esac
+done
+if ! ip -o -4 addr show dev "$DEV" | awk '{print $4}' | grep -Fxq "$WANT_ADDR"; then
+    echo "device $DEV no ip address, so add ip address for it"
+    ip addr replace "$WANT_ADDR" brd "$BROADCAST" dev "$DEV"
+fi
+
+`)
 	b.WriteString(`# Reject overlapping external selectors before any partial-selector deletion.
 ip rule show | awk -v priority="$PRIORITY:" -v table="$TABLE" -v dev="$DEV" -v ip="$IP" '
 $1 == priority {

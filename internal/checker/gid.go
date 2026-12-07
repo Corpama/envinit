@@ -118,8 +118,8 @@ func resolveBandwidthGIDs(opts Options, targets []Target, groups resolvedRDMAGro
 		return nil
 	}
 	for _, target := range targets {
-		for i := range groups[target.Name] {
-			group := &groups[target.Name][i]
+		for i := range groups[targetKey(target)] {
+			group := &groups[targetKey(target)][i]
 			port := group.IBPort
 			if port == 0 {
 				port = 1
@@ -151,7 +151,7 @@ func resolveBandwidthGIDs(opts Options, targets []Target, groups resolvedRDMAGro
 					return err
 				}
 				var err error
-				selected, err = selectGIDIndex(opts, target, *group, candidates, strings.Join(evidence, "\n"))
+				selected, err = resolveGIDWithoutAutoMatch(opts, target, *group, candidates, strings.Join(evidence, "\n"))
 				if err != nil {
 					return err
 				}
@@ -159,6 +159,57 @@ func resolveBandwidthGIDs(opts Options, targets []Target, groups resolvedRDMAGro
 			group.GIDIndex = new(int)
 			*group.GIDIndex = selected
 			fmt.Fprintf(opts.Output, "GID %s %s port=%d interface=%s index=%d\n", target.Name, group.IBDevice, port, iface, selected)
+		}
+	}
+	return nil
+}
+
+// resolveGIDWithoutAutoMatch handles the case where no GID could be derived from
+// the target. An interactive terminal may still ask the operator; without one
+// the run either falls back to the configured fixed index or stops with an
+// explicit error. It never continues without a GID, because ib_write_bw would
+// then measure a different path than the one that was verified.
+func resolveGIDWithoutAutoMatch(opts Options, target Target, group spec.CheckRDMAGroup, candidates []gidCandidate, evidence string) (int, error) {
+	cfg := opts.Bundle.Check.Bandwidth
+	if cfg.GIDIndexSet && cfg.GIDIndex >= 0 {
+		message := fmt.Sprintf("GID auto found no match on %s/%s; falling back to configured check.bandwidth.gid_index=%d", target.Name, group.IBDevice, cfg.GIDIndex)
+		fmt.Fprintf(opts.Output, "WARN %s\n", message)
+		opts.warnf("%s", message)
+		return cfg.GIDIndex, nil
+	}
+	if !terminalAvailable() {
+		return 0, fmt.Errorf("GID auto failed on %s/%s and no terminal is available to choose an index; set check.bandwidth.gid_index to a fixed index, or run the check from an interactive terminal. Evidence: %s", target.Name, group.IBDevice, evidence)
+	}
+	return selectGIDIndex(opts, target, group, candidates, evidence)
+}
+
+// terminalAvailable reports whether an interactive prompt can be shown.
+func terminalAvailable() bool {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	_ = tty.Close()
+	return true
+}
+
+// validateBandwidthGIDArgs refuses to start a verbs-mode measurement that would
+// run without a GID index.
+func validateBandwidthGIDArgs(cfg spec.CheckBandwidthConfig, mode string, groups resolvedRDMAGroups) error {
+	if mode != BandwidthModeVerbs {
+		return nil
+	}
+	for key, list := range groups {
+		for idx, group := range list {
+			if cfg.GIDIndexAuto {
+				if group.GIDIndex == nil {
+					return fmt.Errorf("verbs mode on %s rdma%d: automatic GID selection did not resolve an index; refusing to run without -x", key, idx+1)
+				}
+				continue
+			}
+			if cfg.GIDIndex < 0 {
+				return fmt.Errorf("verbs mode on %s rdma%d: check.bandwidth.gid_index must be a non-negative integer or \"auto\"", key, idx+1)
+			}
 		}
 	}
 	return nil

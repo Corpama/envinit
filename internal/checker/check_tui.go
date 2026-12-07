@@ -118,7 +118,7 @@ func startCheckTUI(input *os.File, output *os.File, stages []string, checkCtx co
 	model.abortStage = aborts.abortStage
 	model.retestItem = controller.requestRetest
 	model.exportArchive = controller.exportArchive
-	model.exportPath = defaultCheckReportPath(report.started)
+	model.exportPath = resolveCheckReportPath(report.started)
 	controller.program = tea.NewProgram(
 		model,
 		tea.WithInput(input),
@@ -283,9 +283,9 @@ func (c *checkTUIController) Write(p []byte) (int, error) {
 	}
 	c.mu.Unlock()
 	for _, chunk := range chunks {
-		if err := c.report.appendLog(stage, chunk); err != nil {
-			return 0, err
-		}
+		// A log write problem is recorded on the report and shown as a warning;
+		// it must never break the console stream.
+		_ = c.report.appendLog(stage, chunk)
 	}
 	for _, chunk := range chunks {
 		if chunk != "" {

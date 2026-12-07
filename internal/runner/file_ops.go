@@ -245,21 +245,6 @@ func (a *App) ifcfgBackupTargets() []string {
 	return targets
 }
 
-func (a *App) backupExistingTargets(targets []string) error {
-	seen := map[string]bool{}
-	for _, target := range targets {
-		path := a.targetPath(target)
-		if seen[path] {
-			continue
-		}
-		seen[path] = true
-		if err := a.moveToBackup(path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (a *App) moveToBackup(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -449,6 +434,7 @@ func (a *App) movePath(source string, target string) error {
 			return fmt.Errorf("refuse to replace non-regular move target %s", target)
 		}
 		rollback = filepath.Join(filepath.Dir(targetPath), fmt.Sprintf(".envinit-old-%d", time.Now().UnixNano()))
+		registerTempArtifact(rollback)
 		if err := os.Rename(targetPath, rollback); err != nil {
 			return fmt.Errorf("prepare move target %s: %w", target, err)
 		}
@@ -494,6 +480,7 @@ func placeMovedPath(source, target string, info fs.FileInfo) error {
 	if err != nil {
 		return err
 	}
+	registerTempArtifact(staged)
 	defer os.RemoveAll(staged)
 	if err := copyDirectoryTree(source, staged); err != nil {
 		return err
@@ -540,6 +527,9 @@ func (a *App) chmodPath(path string, mode fs.FileMode) error {
 }
 
 func (a *App) copyMaterial(source string, target string) error {
+	// The source follows the same alternate-root rule as the target, so a
+	// preview against another root reads the material from that root.
+	source = a.resolvePath(source)
 	info, err := os.Stat(source)
 	if err != nil {
 		return fmt.Errorf("stat material %s: %w", source, err)
@@ -580,6 +570,7 @@ func (a *App) copyDirWithBackup(source string, target string) error {
 	if err != nil {
 		return err
 	}
+	registerTempArtifact(staged)
 	defer os.RemoveAll(staged)
 	if err := copyDirectoryTree(source, staged); err != nil {
 		return fmt.Errorf("stage directory %s: %w", source, err)
@@ -590,6 +581,7 @@ func (a *App) copyDirWithBackup(source string, target string) error {
 			return err
 		}
 		rollback = filepath.Join(filepath.Dir(target), ".envinit-old-"+filepath.Base(staged))
+		registerTempArtifact(rollback)
 		if err := os.Rename(target, rollback); err != nil {
 			return fmt.Errorf("prepare directory replacement %s: %w", target, err)
 		}
@@ -665,6 +657,7 @@ func (a *App) copyDirectoryToBackup(path string) error {
 	if err != nil {
 		return err
 	}
+	registerTempArtifact(staged)
 	defer os.RemoveAll(staged)
 	if err := copyDirectoryTree(path, staged); err != nil {
 		return err

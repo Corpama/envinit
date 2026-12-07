@@ -14,7 +14,8 @@ import (
 
 func evolutionApp(t *testing.T) *App {
 	t.Helper()
-	return &App{Root: t.TempDir(), Output: io.Discard, Bundle: spec.Bundle{Defaults: spec.Defaults{RDMAMode: spec.RDMAModeOff}}}
+	enabled := true
+	return &App{Root: t.TempDir(), Output: io.Discard, Bundle: spec.Bundle{Defaults: spec.Defaults{RDMAMode: spec.RDMAModeOff, ApplyNetworkImmediately: &enabled}}}
 }
 
 func TestNetworkTransactionPreservesSuccessfulManifestUntilVerification(t *testing.T) {
@@ -225,33 +226,64 @@ func TestSysctlExternalEditBlocksBeforeWriting(t *testing.T) {
 	}
 }
 
-func TestMissingSysctlOwnershipDoesNotAdoptExistingCanonicalKey(t *testing.T) {
+func TestMissingSysctlOwnershipTakesOverExistingKey(t *testing.T) {
 	a := evolutionApp(t)
 	a.Machine.RDMA = []spec.RDMAConfig{{Name: "rdma1", IP: "40.1.1.2", Prefix: 24, Gateway: "40.1.1.1", Table: 101}}
 	key := "net.ipv4.conf.rdma1.arp_ignore"
-	content := key + " = 2\n"
-	if err := atomicWriteFile(a.targetPath(sysctlFile), []byte(content), 0o644); err != nil {
+	if err := atomicWriteFile(a.targetPath(sysctlFile), []byte(key+" = 2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.ensureSysctlSettings(); err != nil {
 		t.Fatal(err)
 	}
+	transaction := readSysctlTransaction(t, a)
+	if transaction.Next.Unowned[key] {
+		t.Fatalf("an existing key must not stay unowned, otherwise the configured value never takes effect: %+v", transaction.Next)
+	}
+	if _, ok := transaction.Next.Entries[key]; !ok {
+		t.Fatalf("existing key was not taken over: %+v", transaction.Next)
+	}
+}
+
+func TestSysctlOverridesExistingDifferentValueWithWarning(t *testing.T) {
+	a := evolutionApp(t)
+	a.Machine.RDMA = []spec.RDMAConfig{{Name: "rdma1", IP: "40.1.1.2", Prefix: 24, Gateway: "40.1.1.1", Table: 101}}
+	key := "net.ipv4.conf.rdma1.arp_ignore"
+	if err := atomicWriteFile(a.targetPath(sysctlFile), []byte(key+" = 7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	a.Output = &log
+	if err := a.ensureSysctlSettings(); err != nil {
+		t.Fatal(err)
+	}
+	transaction := readSysctlTransaction(t, a)
+	if _, ok := transaction.Next.Entries[key]; !ok {
+		t.Fatalf("existing key was not taken over: %+v", transaction.Next)
+	}
+	if !strings.Contains(log.String(), "overrides it with") {
+		t.Fatalf("expected an override warning, got:\n%s", log.String())
+	}
+	data, err := os.ReadFile(a.targetPath(sysctlFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), key+" = 2") || strings.Contains(string(data), key+" = 7") {
+		t.Fatalf("configured value did not replace the existing one:\n%s", data)
+	}
+}
+
+func readSysctlTransaction(t *testing.T, a *App) sysctlTransaction {
+	t.Helper()
 	data, err := os.ReadFile(a.targetPath(sysctlTransactionFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ownership sysctlOwnership
 	var transaction sysctlTransaction
 	if err := json.Unmarshal(data, &transaction); err != nil {
 		t.Fatal(err)
 	}
-	ownership = transaction.Next
-	if !ownership.Unowned[key] {
-		t.Fatalf("existing canonical key was adopted: %+v", ownership)
-	}
-	if _, ok := ownership.Entries[key]; ok {
-		t.Fatalf("existing key became owned: %+v", ownership)
-	}
+	return transaction
 }
 
 func TestNetworkActionPersistsFailureAndRetriesSameAction(t *testing.T) {
@@ -302,8 +334,14 @@ func TestDeferredNetworkDoesNotCommitLiveSuccess(t *testing.T) {
 	if a.pathExists(networkManifestFile) {
 		t.Fatal("deferred configuration recorded as live success")
 	}
-	if a.networkTransaction.Phase != "awaiting-runtime" {
-		t.Fatal("missing deferred status")
+	if !a.pathExists(networkDeferredFile) {
+		t.Fatal("missing deferred completion record")
+	}
+	if a.pathExists(networkTransactionFile) {
+		t.Fatal("completed deferred change left an unfinished transaction")
+	}
+	if a.networkTransaction != nil {
+		t.Fatal("deferred change did not close the transaction")
 	}
 }
 

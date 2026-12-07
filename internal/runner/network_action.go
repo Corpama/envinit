@@ -17,15 +17,6 @@ func commandValue(args []string, key string) string {
 	return ""
 }
 
-func positionalAfter(args []string, token string) string {
-	for i := range args[:max(0, len(args)-1)] {
-		if args[i] == token {
-			return args[i+1]
-		}
-	}
-	return ""
-}
-
 // The observation is saved on both sides of the command. Ownership validation
 // happens in the caller; these conditions verify the exact command's effect.
 func (a *App) observeNetworkAction(kind, target string, args []string) (string, bool, error) {

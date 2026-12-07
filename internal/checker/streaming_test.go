@@ -133,8 +133,8 @@ func TestBandwidthLiveTrackerRendersFullMatrixBeforeUpdates(t *testing.T) {
 		{Name: "node2", RDMA: []spec.RDMARecord{{Name: "eth1", IP: "10.0.1.2"}}},
 	}
 	groups := resolvedRDMAGroups{
-		"node1": {{IBDevice: "mlx5_1"}},
-		"node2": {{IBDevice: "mlx5_2"}},
+		targetKey(targets[0]): {{IBDevice: "mlx5_1"}},
+		targetKey(targets[1]): {{IBDevice: "mlx5_2"}},
 	}
 	tracker := newBandwidthLiveTracker(Options{
 		Bundle: spec.Bundle{Check: spec.CheckConfig{Bandwidth: spec.CheckBandwidthConfig{BasePort: 18515}}},
@@ -149,9 +149,9 @@ func TestBandwidthLiveTrackerRendersFullMatrixBeforeUpdates(t *testing.T) {
 			t.Fatalf("initial bandwidth matrix missing %q:\n%q", want, initial)
 		}
 	}
-	stream := bandwidthStreamsForGroups(spec.CheckBandwidthConfig{BasePort: 18515}, groups["node1"], groups["node2"])[0]
+	stream := bandwidthStreamsForGroups(spec.CheckBandwidthConfig{BasePort: 18515}, groups[targetKey(targets[0])], groups[targetKey(targets[1])])[0]
 	tracker.MarkRunning(targets[0], targets[1], []checkStream{stream})
-	result := resultFromOutput(spec.CheckBandwidthConfig{}, targets[0], targets[1], stream, "65536 100 400.00 387.42")
+	result := resultFromOutput(spec.CheckBandwidthConfig{}, targets[0], targets[1], stream, "#bytes #iterations BW peak[Gb/sec] BW average[Gb/sec]\n65536 100 400.00 387.42", false)
 	tracker.Complete(result)
 	got := output.String()
 	for _, want := range []string{"RUNNING", "PASS", "387.42 Gbps"} {
@@ -171,11 +171,11 @@ func TestBandwidthAutoThresholdUsesSlowerEndpointAndThirtyPercentTolerance(t *te
 		ServerSpeed: bandwidthNICSpeed{MaximumMbps: 400000, CurrentMbps: 400000},
 		ClientSpeed: bandwidthNICSpeed{MaximumMbps: 200000, CurrentMbps: 200000},
 	}
-	passed := resultFromOutput(cfg, server, client, stream, "65536 100 150.00 150.00")
+	passed := resultFromOutput(cfg, server, client, stream, "#bytes #iterations BW peak[Gb/sec] BW average[Gb/sec]\n65536 100 150.00 150.00", false)
 	if !passed.Passed || passed.BaselineGBits != 200 || passed.ThresholdGBits != 140 || passed.ThresholdMode != "auto" {
 		t.Fatalf("unexpected auto threshold result: %#v", passed)
 	}
-	failed := resultFromOutput(cfg, server, client, stream, "65536 100 130.00 130.00")
+	failed := resultFromOutput(cfg, server, client, stream, "#bytes #iterations BW peak[Gb/sec] BW average[Gb/sec]\n65536 100 130.00 130.00", false)
 	if failed.Passed {
 		t.Fatalf("130 Gbps unexpectedly passed 140 Gbps threshold: %#v", failed)
 	}
@@ -184,12 +184,12 @@ func TestBandwidthAutoThresholdUsesSlowerEndpointAndThirtyPercentTolerance(t *te
 func TestBandwidthAutoThresholdFailsWhenEndpointMaximumIsUnknown(t *testing.T) {
 	cfg := spec.CheckBandwidthConfig{MinGBitsAuto: true}
 	stream := checkStream{ServerSpeed: bandwidthNICSpeed{MaximumMbps: 400000}}
-	result := resultFromOutput(cfg, Target{Name: "server"}, Target{Name: "client"}, stream, "65536 100 390.00 390.00")
+	result := resultFromOutput(cfg, Target{Name: "server"}, Target{Name: "client"}, stream, "#bytes #iterations BW peak[Gb/sec] BW average[Gb/sec]\n65536 100 390.00 390.00", false)
 	if result.Passed || !strings.Contains(result.ThresholdError, "client max=unknown") {
 		t.Fatalf("unknown auto baseline was not rejected: %#v", result)
 	}
 	cfg = spec.CheckBandwidthConfig{MinGBits: 0, MinGBitsSet: true}
-	result = resultFromOutput(cfg, Target{Name: "server"}, Target{Name: "client"}, stream, "65536 100 1.00 1.00")
+	result = resultFromOutput(cfg, Target{Name: "server"}, Target{Name: "client"}, stream, "#bytes #iterations BW peak[Gb/sec] BW average[Gb/sec]\n65536 100 1.00 1.00", false)
 	if !result.Passed || result.ThresholdMode != "disabled" {
 		t.Fatalf("explicit zero should only record bandwidth: %#v", result)
 	}
@@ -220,7 +220,7 @@ func TestBandwidthTUIHeatmapSwitchesDirectionAndMovesCells(t *testing.T) {
 		for clientIndex := 0; clientIndex < 2; clientIndex++ {
 			for serverIndex := 0; serverIndex < 2; serverIndex++ {
 				stream := checkStream{ClientRDMAIndex: clientIndex, ServerRDMAIndex: serverIndex, ClientSpeed: bandwidthNICSpeed{MaximumMbps: 400000}, ServerSpeed: bandwidthNICSpeed{MaximumMbps: 400000}}
-				result := resultFromOutput(cfg, pair[0], pair[1], stream, fmt.Sprintf("65536 100 %.2f %.2f", 385+float64(clientIndex+serverIndex), 385+float64(clientIndex+serverIndex)))
+				result := resultFromOutput(cfg, pair[0], pair[1], stream, fmt.Sprintf("#bytes #iterations BW peak[Gb/sec] BW average[Gb/sec]\n65536 100 %.2f %.2f", 385+float64(clientIndex+serverIndex), 385+float64(clientIndex+serverIndex)), false)
 				items = append(items, bandwidthTUIItem(result, "PASS"))
 			}
 		}
@@ -304,7 +304,7 @@ func TestCollectBandwidthServerOutputReadsAndRemovesLog(t *testing.T) {
 	if err := os.WriteFile(logPath+".pid", []byte("99999999\n"), 0o600); err != nil {
 		t.Fatalf("write server pid: %v", err)
 	}
-	output, err := collectBandwidthServerOutput(Options{}, Target{Name: "server", Local: true}, "99999999", logPath)
+	output, err := collectBandwidthServerOutput(Options{}, Target{Name: "server", Local: true}, "99999999", logPath, 0)
 	if err != nil {
 		t.Fatalf("collect server output: %v", err)
 	}
@@ -831,5 +831,40 @@ func TestCheckTUIQOnXCCLAbortsSharedStage(t *testing.T) {
 	}
 	if !strings.Contains(model.notice, "shared mpirun") {
 		t.Fatalf("XCCL q exception was not explained: %q", model.notice)
+	}
+}
+
+func TestBandwidthPairsUseDistinctPortBlocks(t *testing.T) {
+	cfg := spec.CheckBandwidthConfig{BasePort: 18515}
+	targets := []Target{
+		{Name: "node1", Address: "10.0.0.1"},
+		{Name: "node2", Address: "10.0.0.2"},
+		{Name: "node3", Address: "10.0.0.3"},
+	}
+	groups := resolvedRDMAGroups{}
+	for _, target := range targets {
+		groups[targetKey(target)] = []spec.CheckRDMAGroup{{IBDevice: "mlx5_0"}, {IBDevice: "mlx5_1"}}
+	}
+	seen := map[int]string{}
+	pairs := bandwidthPairs(targets)
+	if len(pairs) != 6 {
+		t.Fatalf("expected 6 ordered pairs, got %d", len(pairs))
+	}
+	for index, pair := range pairs {
+		opts := bandwidthPairOptions(Options{Bundle: spec.Bundle{Check: spec.CheckConfig{Bandwidth: cfg}}}, targets, groups, index)
+		streams := bandwidthStreamsForTargets(opts, pair[0], pair[1], groups)
+		if len(streams) != 4 {
+			t.Fatalf("pair %d produced %d streams, want 4", index, len(streams))
+		}
+		for _, stream := range streams {
+			if previous, ok := seen[stream.Port]; ok {
+				t.Fatalf("port %d is used by both %s and pair %d", stream.Port, previous, index)
+			}
+			seen[stream.Port] = pair[0].Name + "->" + pair[1].Name
+		}
+	}
+	minPort, maxPort := bandwidthPortRange(cfg, targets, groups)
+	if minPort != 18515 || maxPort != 18515+6*4-1 {
+		t.Fatalf("port range = %d-%d, want 18515-%d", minPort, maxPort, 18515+6*4-1)
 	}
 }

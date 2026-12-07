@@ -2,6 +2,8 @@ package runner
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,10 +26,8 @@ func (a *App) runPostStage() error {
 		return err
 	}
 	if a.Bundle.RDMAExists() {
-		if a.canConfirmNICBindingsForStandaloneStage() {
-			if _, err := a.confirmedNICBindings(); err != nil {
-				return err
-			}
+		if !a.nicBindingReviewRequired() {
+			a.logf("skip NIC binding review: the network stage is not selected")
 		}
 		if err := a.ensurePostBootService(); err != nil {
 			return err
@@ -52,18 +52,118 @@ func (a *App) runPostStage() error {
 			return err
 		}
 		if !ok {
-			a.logf("skip post: power %s not confirmed", powerAction.Action)
-			return nil
+			if a.DryRun {
+				a.logf("dry-run: power %s is not executed without confirmation", powerAction.Action)
+				return nil
+			}
+			return fmt.Errorf("%w: power %s was not confirmed; rerun and confirm, or drop post_power_action.confirm / pass --confirm-all when automation may proceed", ErrManualIntervention, powerAction.Action)
 		}
 	}
-	return a.executeRecorded("post/power", powerAction.Action, "", func() error {
-		return a.runCmd("", nil, "ipmitool", "power", powerAction.Action)
+	return a.runPowerAction(powerAction)
+}
+
+const powerOperationID = "post/power"
+
+// runPowerAction uses the live BMC power state as the authority. The record is
+// kept for auditing and hints; it never blocks an action whose target state can
+// be observed.
+func (a *App) runPowerAction(powerAction resolvedPowerAction) error {
+	action := powerAction.Action
+	target := powerTargetState(action)
+	if target != "" {
+		state, err := a.bmcPowerState()
+		switch {
+		case err != nil:
+			a.logf("warning: could not read the BMC power status (%v); proceeding with power %s", err, action)
+		case state == target:
+			a.logf("power %s is not needed: the BMC reports the chassis is already %s", action, target)
+			return nil
+		default:
+			a.logf("the BMC reports the chassis is %s; executing power %s", state, action)
+		}
+		return a.executeRecordedOp(recordedOperation{
+			ID:        powerOperationID,
+			Input:     action,
+			AuditOnly: true,
+		}, func() error {
+			return a.runCmd("", nil, "ipmitool", "power", action)
+		})
+	}
+
+	// cycle / reset / status have no observable target state, so a successful
+	// record must never be replayed and a failed one needs a human decision.
+	path := a.operationStatePath(powerOperationID)
+	previous, err := a.loadOperationState(path, powerOperationID)
+	if err != nil {
+		return err
+	}
+	switch previous.outcome() {
+	case operationOutcomeSuccess:
+		if !a.RerunRecorded {
+			a.logf("power %s already succeeded once and has no verifiable target state; it is never repeated automatically", action)
+			a.logf("to run it again: add --rerun-recorded, or delete %s and rerun", path)
+			return nil
+		}
+		a.logf("power %s succeeded earlier; --rerun-recorded forces a rerun", action)
+	case operationOutcomeFailed, operationOutcomeInterrupted, operationOutcomeUnknown:
+		a.logf("power %s did not complete in the last run (status %q)", action, previous.Status)
+		if strings.TrimSpace(previous.Error) != "" {
+			a.logf("last failure: %s", previous.Error)
+		}
+		a.logf("record: %s", path)
+		ok, err := a.confirmAction("retry power " + action)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if a.DryRun {
+				a.logf("dry-run: power %s is not retried without confirmation", action)
+				return nil
+			}
+			return fmt.Errorf("%w: power %s was not confirmed; inspect %s and rerun with --rerun-recorded when it is safe", ErrManualIntervention, action, path)
+		}
+	}
+	return a.executeRecordedOp(recordedOperation{
+		ID:        powerOperationID,
+		Input:     action,
+		AuditOnly: true,
+	}, func() error {
+		return a.runCmd("", nil, "ipmitool", "power", action)
 	})
+}
+
+// powerTargetState returns the observable chassis state an action aims for, or
+// an empty string when the action has no such state.
+func powerTargetState(action string) string {
+	switch action {
+	case "soft", "off":
+		return "off"
+	case "on":
+		return "on"
+	default:
+		return ""
+	}
+}
+
+func (a *App) bmcPowerState() (string, error) {
+	out, err := a.captureCmd("", nil, "ipmitool", "power", "status")
+	if err != nil {
+		return "", err
+	}
+	lower := strings.ToLower(out)
+	switch {
+	case strings.Contains(lower, "power is on"):
+		return "on", nil
+	case strings.Contains(lower, "power is off"):
+		return "off", nil
+	default:
+		return "", fmt.Errorf("unrecognized ipmitool power status output: %s", strings.TrimSpace(out))
+	}
 }
 
 func (a *App) installPostPackages() error {
 	for _, pkg := range nonEmpty(a.Bundle.PostPackages) {
-		if err := a.installLocalPackages([]string{pkg}); err != nil {
+		if err := a.installLocalPackages(a.resolvePaths([]string{pkg})); err != nil {
 			return err
 		}
 	}
@@ -138,11 +238,23 @@ func (a *App) runPostTask(idx int, task spec.PostTask) error {
 		if err := requirePostTaskFields(idx, task, "command"); err != nil {
 			return err
 		}
-		return a.executeRecorded(fmt.Sprintf("post/cmd/%d", idx), task, task.CheckCommand, func() error {
+		return a.executeRecordedOp(recordedOperation{
+			ID:        postTaskOperationID(task),
+			Input:     task,
+			LogCheck:  strings.TrimSpace(task.CheckCommand),
+			AlwaysRun: task.AlwaysRun,
+			SkipHints: []string{
+				fmt.Sprintf("to run it manually: %s", strings.TrimSpace(task.Command)),
+			},
+		}, func() error {
 			return a.runCmd("", nil, "bash", "-lc", strings.TrimSpace(task.Command))
 		})
 	case "mv":
 		if err := requirePostTaskFields(idx, task, "source", "target"); err != nil {
+			return err
+		}
+		// Re-validate: the configuration may have changed after bundle validation.
+		if err := spec.ValidatePostTaskSafety(idx, task); err != nil {
 			return err
 		}
 		source, target := strings.TrimSpace(task.Source), strings.TrimSpace(task.Target)
@@ -156,6 +268,10 @@ func (a *App) runPostTask(idx int, task spec.PostTask) error {
 		return a.movePath(source, target)
 	case "rm":
 		if err := requirePostTaskFields(idx, task, "path"); err != nil {
+			return err
+		}
+		// Re-validate: the configuration may have changed after bundle validation.
+		if err := spec.ValidatePostTaskSafety(idx, task); err != nil {
 			return err
 		}
 		return a.removePath(strings.TrimSpace(task.Path))
@@ -179,6 +295,16 @@ func (a *App) runPostTask(idx int, task spec.PostTask) error {
 
 func normalizePostTaskType(raw string) string {
 	return strings.TrimSpace(strings.ToLower(raw))
+}
+
+// postTaskOperationID keeps the record stable across task reordering: the task
+// name when present, otherwise a short digest of the command itself.
+func postTaskOperationID(task spec.PostTask) string {
+	if name := strings.TrimSpace(task.Name); name != "" {
+		return "post/cmd/" + name
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(task.Command)))
+	return "post/cmd/" + hex.EncodeToString(sum[:])[:12]
 }
 
 func requirePostTaskFields(idx int, task spec.PostTask, fields ...string) error {
@@ -210,11 +336,26 @@ func (a *App) postPowerAction() (resolvedPowerAction, error) {
 	if action == "" {
 		return resolvedPowerAction{}, fmt.Errorf("unsupported post_power_action.action %q", a.Bundle.PostPowerAction.Action)
 	}
-	confirm := false
+	// An explicitly planned power action needs confirmation unless the bundle
+	// opts out. Silently powering a chassis off in automation is not safe.
+	confirm := true
 	if a.Bundle.PostPowerAction.Confirm != nil {
 		confirm = *a.Bundle.PostPowerAction.Confirm
 	}
+	if isHardPowerAction(a.Bundle.PostPowerAction.Action) {
+		a.logf("post_power_action.action %q is a hard BMC power cycle (ipmitool power cycle): the chassis is cut off immediately, it is not a graceful reboot", strings.TrimSpace(a.Bundle.PostPowerAction.Action))
+	}
 	return resolvedPowerAction{Action: action, Confirm: confirm}, nil
+}
+
+// isHardPowerAction reports actions that map to an immediate BMC power cycle.
+func isHardPowerAction(raw string) bool {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "cycle", "power_cycle", "reboot":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizePowerAction(raw string) string {
@@ -315,22 +456,25 @@ func (a *App) renderPostBootScriptWithExistingCustom() (string, error) {
 	return renderPostBootScript(a.Machine, custom), nil
 }
 
+// confirmAction asks on the controlling terminal, the same channel the NIC
+// review uses. Automation cannot answer it: without a terminal the run fails
+// instead of silently skipping a power action, unless --confirm-all was given.
 func (a *App) confirmAction(action string) (bool, error) {
 	if a.DryRun {
 		a.logf("dry-run: would ask for confirmation before ipmitool %s", action)
 		return false, nil
 	}
-	info, err := os.Stdin.Stat()
+	if a.ConfirmAll {
+		a.logf("--confirm-all: proceeding with ipmitool %s without asking", action)
+		return true, nil
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
-		return false, fmt.Errorf("check stdin for confirmation: %w", err)
+		return false, fmt.Errorf("%w: %s needs an interactive confirmation but /dev/tty is not available; run from a local console or an SSH session with a TTY, or pass --confirm-all when automation may proceed: %w", ErrManualIntervention, action, err)
 	}
-	if info.Mode()&os.ModeCharDevice == 0 {
-		a.logf("skip post: stdin is not interactive, so confirmation cannot be collected")
-		return false, nil
-	}
-
+	defer tty.Close()
 	fmt.Fprintf(a.Output, "Confirm %s now? Type 'yes' to continue: ", action)
-	reader := bufio.NewReader(os.Stdin)
+	reader := bufio.NewReader(tty)
 	answer, err := reader.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, fmt.Errorf("read %s confirmation: %w", strings.ReplaceAll(action, " ", "-"), err)

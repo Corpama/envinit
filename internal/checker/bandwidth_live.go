@@ -25,16 +25,13 @@ func newBandwidthLiveTracker(opts Options, targets []Target, groups resolvedRDMA
 	tracker := &bandwidthLiveTracker{rowByID: map[string]int{}, cfg: opts.Bundle.Check.Bandwidth, stage: opts.currentBandwidthStage(), mode: opts.currentBandwidthMode()}
 	var rows [][]string
 	var tuiItems []checkTUIItem
-	for i := 0; i < len(targets); i++ {
-		for j := i + 1; j < len(targets); j++ {
-			for _, pair := range [][2]Target{{targets[i], targets[j]}, {targets[j], targets[i]}} {
-				for _, stream := range bandwidthStreamsForTargets(opts, pair[0], pair[1], groups) {
-					result := pendingBandwidthResultForConfig(opts.Bundle.Check.Bandwidth, pair[0], pair[1], stream)
-					tracker.rowByID[bandwidthResultID(result)] = len(rows)
-					rows = append(rows, bandwidthResultCells(result, "WAIT", true))
-					tuiItems = append(tuiItems, bandwidthTUIItemForStage(result, "WAIT", tracker.stage))
-				}
-			}
+	for pairIndex, pair := range bandwidthPairs(targets) {
+		pairOpts := bandwidthPairOptions(opts, targets, groups, pairIndex)
+		for _, stream := range bandwidthStreamsForTargets(pairOpts, pair[0], pair[1], groups) {
+			result := pendingBandwidthResultForConfig(opts.Bundle.Check.Bandwidth, pair[0], pair[1], stream)
+			tracker.rowByID[bandwidthResultID(result)] = len(rows)
+			rows = append(rows, bandwidthResultCells(result, "WAIT", true))
+			tuiItems = append(tuiItems, bandwidthTUIItemForStage(result, "WAIT", tracker.stage))
 		}
 	}
 	tracker.table = newLiveResultTable(opts.Output, opts.LiveOutput && !opts.DryRun && opts.checkTUI == nil, "Bandwidth live results:", bandwidthResultHeaders(), rows)
@@ -136,7 +133,8 @@ func pendingBandwidthResultForConfig(cfg spec.CheckBandwidthConfig, server, clie
 }
 
 func bandwidthResultID(result Result) string {
-	return result.Client.Name + "\x00" + result.Server.Name + "\x00" +
+	// Control addresses, not host names: two inventory rows may share a name.
+	return targetKey(result.Client) + "\x00" + targetKey(result.Server) + "\x00" +
 		rdmaLabel(result.ClientRDMAIndex) + "\x00" + rdmaLabel(result.ServerRDMAIndex) + "\x00" +
 		result.ClientXP + "\x00" + result.ServerXP + "\x00" + strconv.Itoa(result.Port)
 }
@@ -223,12 +221,13 @@ func registerBandwidthRetests(opts Options, targets []Target, groups resolvedRDM
 	if opts.checkTUI == nil {
 		return
 	}
-	for i := 0; i < len(targets); i++ {
-		for j := i + 1; j < len(targets); j++ {
-			for _, pair := range [][2]Target{{targets[i], targets[j]}, {targets[j], targets[i]}} {
+	for pairIndex, pair := range bandwidthPairs(targets) {
+		pairOpts := bandwidthPairOptions(opts, targets, groups, pairIndex)
+		{
+			{
 				server := pair[0]
 				client := pair[1]
-				for _, plannedStream := range bandwidthStreamsForTargets(opts, server, client, groups) {
+				for _, plannedStream := range bandwidthStreamsForTargets(pairOpts, server, client, groups) {
 					stream := plannedStream
 					itemID := bandwidthStreamTUIIDForStage(opts.currentBandwidthStage(), server, client, stream)
 					stage := opts.currentBandwidthStage()

@@ -133,6 +133,16 @@ func (m *checkAbortManager) abortStage(stage string) bool {
 	return true
 }
 
+// aborted reports whether the operator stopped any item or stage.
+func (m *checkAbortManager) aborted() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.abortedStages) > 0 || len(m.abortedItems) > 0
+}
+
 func (m *checkAbortManager) failures() []string {
 	if m == nil {
 		return nil

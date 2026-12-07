@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"envinit/internal/spec"
 )
@@ -29,20 +30,37 @@ type Options struct {
 	RunXCCL      bool
 	// BandwidthModes selects the connection setup used by ib_write_bw. An empty
 	// slice preserves the historical behavior and runs RDMA-CM only.
-	BandwidthModes  []string
-	DryRun          bool
-	LiveOutput      bool
-	Output          io.Writer
-	Context         context.Context
-	CommandRunner   func(spec.CheckConfig, Target, string) (string, error)
-	FileCopier      func(spec.CheckConfig, Target, string, string) error
-	bandwidthLive   *bandwidthLiveTracker
-	bandwidthSpeeds bandwidthSpeedInventory
-	checkTUI        *checkTUIController
-	aborts          *checkAbortManager
-	bandwidthMode   string
-	bandwidthStage  string
-	counterStage    string
+	BandwidthModes []string
+	DryRun         bool
+	LiveOutput     bool
+	Output         io.Writer
+	Context        context.Context
+	// RemoteCommandTimeout overrides the fixed per-command deadline. Zero keeps
+	// defaultRemoteCommandTimeout.
+	RemoteCommandTimeout time.Duration
+	CommandRunner        func(spec.CheckConfig, Target, string) (string, error)
+	FileCopier           func(spec.CheckConfig, Target, string, string) error
+	bandwidthLive        *bandwidthLiveTracker
+	bandwidthSpeeds      bandwidthSpeedInventory
+	checkTUI             *checkTUIController
+	aborts               *checkAbortManager
+	bandwidthMode        string
+	bandwidthStage       string
+	// bandwidthPortOffset shifts this pair's ports so no two test groups share
+	// a port block.
+	bandwidthPortOffset int
+	counterStage        string
+	warnings            *checkWarnings
+	whitelist           *counterWhitelist
+}
+
+// counterWhitelist returns the effective counter classification, building it
+// from the bundle when the caller did not prepare one.
+func (o Options) counterWhitelist() *counterWhitelist {
+	if o.whitelist != nil {
+		return o.whitelist
+	}
+	return newCounterWhitelist(o.Bundle.Check.CounterWhitelist)
 }
 
 const (
@@ -130,26 +148,32 @@ type Target struct {
 }
 
 type Result struct {
-	Server           Target
-	Client           Target
-	ServerGroup      spec.CheckRDMAGroup
-	ClientGroup      spec.CheckRDMAGroup
-	ServerRDMAIndex  int
-	ClientRDMAIndex  int
-	ServerXP         string
-	ClientXP         string
-	ServerTopology   string
-	ClientTopology   string
-	Degraded         bool
-	Port             int
-	GBits            float64
-	Passed           bool
-	Output           string
-	ClientOutput     string
-	ServerOutput     string
-	ClientError      string
-	ServerError      string
-	ThresholdMode    string
+	Server          Target
+	Client          Target
+	ServerGroup     spec.CheckRDMAGroup
+	ClientGroup     spec.CheckRDMAGroup
+	ServerRDMAIndex int
+	ClientRDMAIndex int
+	ServerXP        string
+	ClientXP        string
+	ServerTopology  string
+	ClientTopology  string
+	Degraded        bool
+	Port            int
+	GBits           float64
+	Passed          bool
+	Output          string
+	ClientOutput    string
+	ServerOutput    string
+	ClientError     string
+	ServerError     string
+	ThresholdMode   string
+	// Measured is false when no bandwidth value could be parsed from the
+	// perftest output. NoDataReason explains why. DryRun marks preview rows,
+	// which never measured anything and keep the historical pass-through.
+	Measured         bool
+	NoDataReason     string
+	DryRun           bool
 	BaselineGBits    float64
 	ThresholdGBits   float64
 	ThresholdKnown   bool
@@ -219,6 +243,10 @@ type rdmaPingResultRow struct {
 
 type nicCounterSnapshot struct {
 	Interfaces map[string]map[string]int64
+	// FEC holds the ethtool --include-statistics --show-fec statistics per
+	// interface. An interface missing from this map produced no FEC data.
+	FEC     map[string]map[string]int64
+	Drivers map[string]string
 }
 
 type rdmaDeviceCounterSnapshot struct {
@@ -229,6 +257,7 @@ type resolvedRDMAGroups map[string][]spec.CheckRDMAGroup
 
 type nicCounterRow struct {
 	Status  string
+	State   string
 	Node    string
 	Iface   string
 	Counter string
@@ -240,6 +269,7 @@ type nicCounterRow struct {
 
 type rdmaDeviceCounterRow struct {
 	Status  string
+	State   string
 	Node    string
 	Device  string
 	Port    string

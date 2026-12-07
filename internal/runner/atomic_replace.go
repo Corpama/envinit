@@ -35,6 +35,9 @@ func atomicReplace(path string, data []byte, mode fs.FileMode) error {
 		return err
 	}
 	tmp := f.Name()
+	// Recorded before any content is written: a kill between create and rename
+	// must still leave a trail the next start can clean up.
+	registerTempArtifact(tmp)
 	defer os.Remove(tmp)
 	if err := f.Chmod(mode.Perm()); err != nil {
 		_ = f.Close()
