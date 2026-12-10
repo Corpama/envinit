@@ -130,27 +130,81 @@ type DiscoverOptions struct {
 	DryRun        bool
 	Output        io.Writer
 	CommandRunner func(spec.CheckConfig, Target, string) (string, error)
+	// PlanningWarnings carries the planning fields discovery could not require
+	// up front (management prefix/gateway, RDMA prefix/gateway). They are
+	// reported after write-back so an unfilled field stays visible instead of
+	// blocking the run.
+	PlanningWarnings []string
 }
 
 type Target struct {
-	Input                 string
-	Name                  string
-	ExpectedHostname      string
-	DiscoveredHostname    string
-	InventoryIdentity     string
-	InventoryMatched      bool
-	LegacySchema          bool
-	ExplicitIdentity      bool
-	ControlAddress        string
-	Address               string
-	Management            []discoveredIPv4Address
-	ManagementMAC         string
-	ManagementIface       string
+	Input              string
+	Name               string
+	ExpectedHostname   string
+	DiscoveredHostname string
+	InventoryIdentity  string
+	InventoryMatched   bool
+	LegacySchema       bool
+	ExplicitIdentity   bool
+	ControlAddress     string
+	Address            string
+	Management         []discoveredIPv4Address
+	ManagementMAC      string
+	ManagementIface    string
+	// ManagementPrefix and ManagementGateway are facts read from the target.
+	// They are only set when the selected management interface actually
+	// carries the address and the default route, so an empty value means
+	// "not observed" and never overwrites a planned value.
+	ManagementPrefix  int
+	ManagementGateway string
+	// ManagementIface and ManagementMAC name the device that actually carries
+	// the management role on the target. In bond mode that device is the bond
+	// itself, which is why the recorded inventory slots below are separate:
+	// they hold the bond's member interfaces and their MACs.
+	//
+	// ManagementMode is spec.MgmtModeSingle or spec.MgmtModeBond, and
+	// ManagementTargetName is the real device name the recorded slots resolve
+	// to (the bond device in bond mode, the selected interface in single
+	// mode). ManagementTopologyObserved is only true when discovery resolved
+	// that topology from facts on the target; it is what authorizes write-back
+	// to overwrite and, in single mode, clear a stale second slot.
+	ManagementMode              string
+	ManagementTargetName        string
+	ManagementIface1            string
+	ManagementMAC1              string
+	ManagementIface2            string
+	ManagementMAC2              string
+	ManagementTopologyObserved  bool
+	ManagementTopologyAmbiguous bool
+	ManagementTopologyAmbiguity string
+	// ManagementNotices carries every addressed management-capable NIC that
+	// discovery deliberately did not record. They are advisory: they never
+	// fail a run and are reprinted in the end-of-run summary.
+	ManagementNotices []ManagementTopologyNotice
+	// managementTopology holds the sysfs facts topology resolution needs. It
+	// stays on the target so an interactive re-selection of the management
+	// candidate recomputes the recorded topology instead of keeping a stale
+	// one.
+	managementTopology    *managementTopologyFacts
 	DeleteUnmatchedRDMA   bool
 	PreserveUnmatchedRDMA bool
 	PlannedRDMA           []spec.RDMARecord
 	RDMA                  []spec.RDMARecord
 	Local                 bool
+}
+
+// ManagementTopologyNotice records one addressed management-capable NIC that
+// discovery deliberately did not write into the inventory. Discover records
+// only the interface that actually carries the management role; a second
+// addressed NIC is reported for operator review rather than invented into a
+// bond.
+type ManagementTopologyNotice struct {
+	Host          string
+	RecordedIface string
+	RecordedIP    string
+	SkippedIface  string
+	SkippedIP     string
+	SkippedPrefix int
 }
 
 type Result struct {

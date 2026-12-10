@@ -786,6 +786,10 @@ const (
 	MgmtModeSingle = "single"
 	MgmtModeBond   = "bond"
 	MgmtModeAuto   = "auto"
+
+	// DefaultBondDeviceName is the bond device name ResolveMachine falls back
+	// to when bond mode is inferred and no target name is planned.
+	DefaultBondDeviceName = "bond0"
 )
 
 type RDMAConfig struct {
@@ -1216,7 +1220,24 @@ func firstConfiguredBool(defaultValue bool, values ...*bool) bool {
 	return defaultValue
 }
 
+// ResolveOptions selects how strictly a machine row must already be planned.
+type ResolveOptions struct {
+	// AllowMissingPlanning tolerates a row that does not yet carry every
+	// planning field (management prefix/gateway, RDMA ip/prefix/gateway).
+	// Discovery sets it because it collects those facts from the target and
+	// writes them back into the inventory. Every execution path (plan, apply,
+	// check, the configuration tool) leaves it false and keeps failing early
+	// on an incomplete plan. Malformed values are still rejected.
+	AllowMissingPlanning bool
+}
+
+// ResolveMachine resolves a machine row for execution: every planning field
+// the bundle requires must already be present in the inventory.
 func ResolveMachine(bundle Bundle, record MachineRecord, ifaceByMAC map[string]string) (MachineConfig, error) {
+	return ResolveMachineWithOptions(bundle, record, ifaceByMAC, ResolveOptions{})
+}
+
+func ResolveMachineWithOptions(bundle Bundle, record MachineRecord, ifaceByMAC map[string]string, opts ResolveOptions) (MachineConfig, error) {
 	legacyRecord := record.LegacySchema || (!record.FromInventory && strings.TrimSpace(record.HostID) != "")
 	if strings.TrimSpace(record.Hostname) == "" && strings.TrimSpace(record.HostID) != "" {
 		record.Hostname = strings.TrimSpace(record.HostID)
@@ -1265,7 +1286,7 @@ func ResolveMachine(bundle Bundle, record MachineRecord, ifaceByMAC map[string]s
 			record.MgmtIface1 = record.MgmtTargetName
 		}
 	}
-	if !legacyRecord && bundle.ConfigureManagementNetwork() && strings.TrimSpace(record.MgmtIP) == "" {
+	if !legacyRecord && bundle.ConfigureManagementNetwork() && strings.TrimSpace(record.MgmtIP) == "" && !opts.AllowMissingPlanning {
 		return MachineConfig{}, errors.New("mgmt_ip is required when mgmt_mode is specified and management configuration is enabled")
 	}
 	configureMgmt := bundle.ConfigureManagementNetwork() && strings.TrimSpace(record.MgmtIP) != ""
@@ -1279,9 +1300,14 @@ func ResolveMachine(bundle Bundle, record MachineRecord, ifaceByMAC map[string]s
 		mgmtPrefix = p
 	}
 	if configureMgmt && (mgmtPrefix < 1 || mgmtPrefix > 32) {
-		if legacyRecord {
+		switch {
+		case legacyRecord:
 			mgmtPrefix = firstNonZero(bundle.Defaults.MgmtPrefix, 26)
-		} else {
+		case opts.AllowMissingPlanning:
+			// Discovery collects the prefix from the target and writes it back,
+			// so a missing prefix must not stop the run. The collected value is
+			// validated when it is written.
+		default:
 			return MachineConfig{}, errors.New("mgmt_prefix (1..32) is required in inventory when management network configuration is enabled")
 		}
 	}
@@ -1348,11 +1374,14 @@ func ResolveMachine(bundle Bundle, record MachineRecord, ifaceByMAC map[string]s
 	if configureMgmt {
 		mgmtGW = strings.TrimSpace(record.MgmtGateway)
 		if mgmtGW == "" {
-			if legacyRecord && bundle.Defaults.MgmtGateway != "" {
+			switch {
+			case legacyRecord && bundle.Defaults.MgmtGateway != "":
 				mgmtGW = strings.TrimSpace(bundle.Defaults.MgmtGateway)
-			} else if legacyRecord {
+			case legacyRecord:
 				mgmtGW = deriveGateway(record.MgmtIP)
-			} else {
+			case opts.AllowMissingPlanning:
+				// Discovery reads the default-route gateway from the target.
+			default:
 				return MachineConfig{}, errors.New("mgmt_gateway is required in inventory when management network configuration is enabled")
 			}
 		}
@@ -1427,7 +1456,7 @@ func ResolveMachine(bundle Bundle, record MachineRecord, ifaceByMAC map[string]s
 					item.Name = fmt.Sprintf("xgbe%d", idx)
 				}
 			}
-			if bundle.RDMAConfigureIPRoute() && item.IP == "" {
+			if bundle.RDMAConfigureIPRoute() && item.IP == "" && !opts.AllowMissingPlanning {
 				return MachineConfig{}, fmt.Errorf("inventory row missing rdma%d_ip", idx+1)
 			}
 			if bundle.RDMAConfigureIPRoute() && (item.Prefix <= 0 || item.Gateway == "") {
@@ -1438,9 +1467,13 @@ func ResolveMachine(bundle Bundle, record MachineRecord, ifaceByMAC map[string]s
 					if item.Gateway == "" && item.IP != "" {
 						item.Gateway = deriveGateway(item.IP)
 					}
-				} else {
+				} else if !opts.AllowMissingPlanning {
 					return MachineConfig{}, fmt.Errorf("inventory row missing rdma%d_prefix or rdma%d_gateway; fill inventory", idx+1, idx+1)
 				}
+				// Discovery collects a missing prefix/gateway from the target
+				// routes and writes them back, so an unfilled row is not fatal
+				// there. Nothing is invented: the slot stays unresolved until a
+				// fact is observed.
 			}
 			if item.Prefix < 0 || item.Prefix > 32 {
 				return MachineConfig{}, fmt.Errorf("invalid rdma%d_prefix: use 1..32", idx+1)
@@ -1459,7 +1492,7 @@ func ResolveMachine(bundle Bundle, record MachineRecord, ifaceByMAC map[string]s
 	if mgmtMode == MgmtModeBond {
 		bondName = targetName
 		if bondName == "" {
-			bondName = "bond0"
+			bondName = DefaultBondDeviceName
 		}
 	}
 	bondPrimary := strings.TrimSpace(bundle.Defaults.BondPrimary)
@@ -1508,8 +1541,12 @@ func ResolveMachine(bundle Bundle, record MachineRecord, ifaceByMAC map[string]s
 		if err := validateIPv4(cfg.MgmtIP); err != nil {
 			return MachineConfig{}, fmt.Errorf("invalid mgmt_ip: %w", err)
 		}
-		if err := validateIPv4(cfg.MgmtGateway); err != nil {
-			return MachineConfig{}, fmt.Errorf("invalid mgmt_gateway: %w", err)
+		// An empty gateway is only tolerated while discovery is still collecting
+		// it from the target; a gateway that IS present must be a valid address.
+		if cfg.MgmtGateway != "" || !opts.AllowMissingPlanning {
+			if err := validateIPv4(cfg.MgmtGateway); err != nil {
+				return MachineConfig{}, fmt.Errorf("invalid mgmt_gateway: %w", err)
+			}
 		}
 		for _, ip := range cfg.MgmtDNS {
 			if err := validateIPv4(ip); err != nil {
@@ -1565,6 +1602,13 @@ func hasExplicitMgmtSlot(record MachineRecord, slot int) bool {
 	default:
 		return false
 	}
+}
+
+// HasExplicitMgmtSlot reports whether a management slot carries an interface
+// name or a MAC. Callers outside this package use it to reason about mode
+// inference without duplicating the rule.
+func HasExplicitMgmtSlot(record MachineRecord, slot int) bool {
+	return hasExplicitMgmtSlot(record, slot)
 }
 
 func resolveInterfaceName(configuredName string, configuredMAC string, defaultName string, ifaceByMAC map[string]string, label string) (string, string, error) {

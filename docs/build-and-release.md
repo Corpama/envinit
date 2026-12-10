@@ -55,7 +55,25 @@ go version -m dist/env_init_arch
 
 `env_init` 应是 Linux x86-64 ELF，`env_init_arch` 应是 Linux ARM aarch64 ELF。macOS/Windows 可以交叉编译，但不能在本机直接运行 Linux ELF。
 
-当前 env_init **没有 `--version` 子命令，也没有发布版本字符串的 `-X` 注入接口**；不要照搬 downloader 的 ldflags。使用构建时的 Git commit、tag、`go version -m` 中的 VCS 信息和交付记录核对来源；本地脏工作区的构建信息不能当作干净 tag 产物。
+`env_init` 提供 `--version`（等价 `-version`）子命令，并支持通过 `-ldflags -X main.releaseVersion=<版本>` 注入发布版本字符串（包级变量见 `cmd/envinit/main.go`）。不注入时默认值为 `development`：
+
+```bash
+# 不注入：输出 env_init development
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -o dist/env_init ./cmd/envinit
+
+# 注入：输出 env_init <RELEASE_TAG>
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -ldflags "-X main.releaseVersion=${RELEASE_TAG}" -o dist/env_init ./cmd/envinit
+
+./dist/env_init --version
+```
+
+发布脚本 `scripts/github-release.sh` 即以此方式注入，并在构建后用 `test "$(./env_init --version)" = "env_init ${RELEASE_TAG}"` 断言生效。版本值不做格式校验。
+
+注意 `env_init` 与 downloader 的 ldflags 不能互相照搬：downloader 还需要 `-X main.manifestJSONB64=...` 注入发布清单，`env_init` 不需要该参数。
+
+除注入的版本字符串外，仍应使用构建时的 Git commit、tag、`go version -m` 中的 VCS 信息和交付记录核对来源；本地脏工作区的构建信息不能当作干净 tag 产物。
 
 ### 3.2 测试与交付
 

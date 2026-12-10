@@ -21,12 +21,18 @@ func (a *App) Describe() (string, error) {
 		fmt.Fprintf(&b, "Hostname action: %s\n", line)
 	}
 	if a.configureManagementNetwork() {
+		members := strings.Join(a.Machine.MgmtIfaces, ",")
+		if !a.nicBindingReviewRequired() {
+			// The member list was deliberately not resolved against the host, so
+			// an empty list here means "not probed", never "no members".
+			members = "not resolved (the network and udev stages are not selected; add them to resolve management interfaces)"
+		}
 		fmt.Fprintf(&b, "Management network: %s/%d via %s, uplink=%s, members=%s\n",
 			a.Machine.MgmtIP,
 			a.Machine.MgmtPrefix,
 			a.Machine.MgmtGateway,
 			a.managementSummaryName(),
-			strings.Join(a.Machine.MgmtIfaces, ","),
+			members,
 		)
 	} else {
 		fmt.Fprintf(&b, "Management network: skipped (mgmt_ip is empty or configure_management_network=false)\n")

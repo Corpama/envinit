@@ -134,12 +134,24 @@ func New(bundle spec.Bundle, records []spec.MachineRecord, host string, root str
 		hasApplySourceRecord: true,
 		now:                  time.Now,
 	}
-	if app.configureManagementNetwork() {
+	if app.configureManagementNetwork() && app.nicBindingReviewRequired() {
+		// Resolving the management interfaces probes physical NICs and can ask
+		// for confirmation, so it belongs to the network and udev stages only. A
+		// standalone sysctl, mlxconfig, post or hostname run must not probe NICs
+		// or fail on a missing management candidate. Describe and the plan
+		// preview report the skipped resolution instead of an empty member list.
 		if err := app.ensureAutoManagementInterfaces(); err != nil {
 			return nil, err
 		}
 	}
 	return app, nil
+}
+
+// ManagementInterfacesResolved reports whether this run resolved the management
+// interfaces against the host. It is false when the network and udev stages are
+// not selected, in which case the member list is not observed rather than empty.
+func (a *App) ManagementInterfacesResolved() bool {
+	return a.configureManagementNetwork() && a.nicBindingReviewRequired()
 }
 
 func (a *App) Apply() error {

@@ -77,9 +77,6 @@ func fail(err error) {
 
 func main() {
 	if len(os.Args) < 2 {
-		if err := startup.Run("env_init", nil); err != nil {
-			os.Exit(1)
-		}
 		usage()
 		os.Exit(exitConfigError)
 	}
@@ -117,6 +114,53 @@ func loadPlanning(args []string, bundlePath, inventoryPath, sheet string) (b spe
 		startup.Step{Label: "校验机器规划表", Load: func() error { return inventory.ValidateRecords(b, records) }},
 	)
 	return
+}
+
+// loadPlanningForDiscovery validates structure only: discovery collects the
+// missing planning fields from the target and writes them back, so demanding a
+// complete plan up front would make discovery impossible. Plan, apply and
+// check keep the strict validation.
+func loadPlanningForDiscovery(args []string, bundlePath, inventoryPath, sheet string) (b spec.Bundle, records []spec.MachineRecord, warnings []string, err error) {
+	err = startup.Run("env_init", args,
+		startup.Step{Label: "读取配置包", Load: func() error { var e error; b, e = bundle.Load(bundlePath); return e }},
+		startup.Step{Label: "读取机器规划表", Load: func() error { var e error; records, e = inventory.Load(inventoryPath, sheet); return e }},
+		startup.Step{Label: "校验机器规划表", Load: func() error {
+			var e error
+			warnings, e = inventory.ValidateRecordsForDiscovery(b, records)
+			return e
+		}},
+	)
+	return
+}
+
+// loadPlanningForExecution keeps the strict validation and additionally
+// returns non-blocking advisories. Plan and apply use it so a risky inference
+// (for example an inferred bond with the default device name) is announced
+// before execution instead of being applied silently. Strictness is unchanged:
+// collecting advisories never downgrades an error.
+func loadPlanningForExecution(args []string, bundlePath, inventoryPath, sheet string) (b spec.Bundle, records []spec.MachineRecord, advisories []string, err error) {
+	err = startup.Run("env_init", args,
+		startup.Step{Label: "读取配置包", Load: func() error { var e error; b, e = bundle.Load(bundlePath); return e }},
+		startup.Step{Label: "读取机器规划表", Load: func() error { var e error; records, e = inventory.Load(inventoryPath, sheet); return e }},
+		startup.Step{Label: "校验机器规划表", Load: func() error {
+			var e error
+			advisories, e = inventory.ValidateRecordsWithAdvisories(b, records)
+			return e
+		}},
+	)
+	return
+}
+
+// printPlanningAdvisories reports the non-blocking advisories collected for
+// plan and apply. They never stop execution.
+func printPlanningAdvisories(w io.Writer, advisories []string) {
+	if len(advisories) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "WARN planning advisory: %d item(s) resolved by inference and should be confirmed\n", len(advisories))
+	for _, advisory := range advisories {
+		fmt.Fprintf(w, "WARN planning advisory: %s\n", advisory)
+	}
 }
 
 type checkOptions struct {
@@ -311,18 +355,19 @@ func runDiscover(args []string) error {
 	if strings.TrimSpace(opts.hostsRaw) == "" {
 		return asConfigError(fmt.Errorf("--hosts is required"))
 	}
-	b, records, err := loadPlanning(args, opts.bundlePath, opts.inventoryPath, opts.sheet)
+	b, records, planningWarnings, err := loadPlanningForDiscovery(args, opts.bundlePath, opts.inventoryPath, opts.sheet)
 	if err != nil {
 		return asConfigError(err)
 	}
 	return checker.DiscoverNetwork(checker.DiscoverOptions{
-		Bundle:        b,
-		Records:       records,
-		Hosts:         []string{opts.hostsRaw},
-		InventoryPath: strings.TrimSpace(opts.inventoryPath),
-		Confirm:       !opts.yes,
-		DryRun:        opts.dryRun,
-		Output:        os.Stdout,
+		Bundle:           b,
+		Records:          records,
+		Hosts:            []string{opts.hostsRaw},
+		InventoryPath:    strings.TrimSpace(opts.inventoryPath),
+		Confirm:          !opts.yes,
+		DryRun:           opts.dryRun,
+		Output:           os.Stdout,
+		PlanningWarnings: planningWarnings,
 	})
 }
 
@@ -487,10 +532,13 @@ func run(dryRun bool, args []string) error {
 		return asConfigError(fmt.Errorf("--bundle is required"))
 	}
 
-	b, records, err := loadPlanning(args, opts.bundlePath, opts.inventoryPath, opts.sheet)
+	b, records, planningAdvisories, err := loadPlanningForExecution(args, opts.bundlePath, opts.inventoryPath, opts.sheet)
 	if err != nil {
 		return asConfigError(err)
 	}
+	// Advisories are non-blocking, so they go to stderr: the plan preview on
+	// stdout stays machine-parseable.
+	printPlanningAdvisories(os.Stderr, planningAdvisories)
 
 	stages, err := parseStages(opts.stagesRaw)
 	if err != nil {
@@ -577,12 +625,19 @@ func buildPlanPreview(app *runner.App, log string) planPreview {
 		preview.Hostname = app.Machine.Hostname
 	}
 	if app.Bundle.ConfigureManagementNetwork() && strings.TrimSpace(app.Machine.MgmtIP) != "" {
+		members := strings.Join(app.Machine.MgmtIfaces, ",")
+		if !app.ManagementInterfacesResolved() {
+			// New() skips management interface resolution when neither network
+			// nor udev is selected, so an empty member list means "not probed",
+			// not "no members". Say so instead of printing members=.
+			members = "not resolved (the network and udev stages are not selected; add them to resolve management interfaces)"
+		}
 		preview.Management = fmt.Sprintf("%s/%d via %s, uplink=%s, members=%s",
 			app.Machine.MgmtIP,
 			app.Machine.MgmtPrefix,
 			app.Machine.MgmtGateway,
 			managementPlanName(app.Machine.MgmtBondName, app.Machine.MgmtIfaces),
-			strings.Join(app.Machine.MgmtIfaces, ","),
+			members,
 		)
 	} else {
 		preview.Management = "skipped (mgmt_ip is empty or configure_management_network=false)"

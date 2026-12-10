@@ -261,7 +261,10 @@ func TestAutoDiscoverClassifiesManagementGIDAndExpandsEightRDMANICs(t *testing.T
 	if count := strings.Count(output.String(), "WARN discover gateway node1 rdma"); count != 8 {
 		t.Fatalf("expected one gateway reminder per RDMA slot, got %d:\n%s", count, output.String())
 	}
-	if !strings.Contains(output.String(), "inventory_gateway=(not set in inventory)") {
+	// Discovery now reads gateways from the target's routing tables, so the
+	// reminder reports what was (or was not) observed rather than claiming
+	// that discovery never looked.
+	if !strings.Contains(output.String(), "gateway=(not observed on the target)") {
 		t.Fatalf("missing explicit unset-gateway reminder:\n%s", output.String())
 	}
 }
@@ -576,10 +579,11 @@ func TestNetworkDiscoveryReviewCanRemapRDMASlots(t *testing.T) {
 	}
 	var output strings.Builder
 	printDiscoverGatewayReminders(&output, got)
+	// The reminder now reports the observed gateway per slot instead of
+	// asserting that discovery cannot verify gateways at all.
 	for _, want := range []string{
-		"check each rdmaN_gateway",
-		"rdma1 iface=ens11f0np0 ip=10.61.11.23 inventory_gateway=10.61.11.1",
-		"rdma2 iface=ens13f0np0 ip=10.61.13.23 inventory_gateway=10.61.12.1",
+		"rdma1 iface=ens11f0np0 ip=10.61.11.23 gateway=10.61.11.1",
+		"rdma2 iface=ens13f0np0 ip=10.61.13.23 gateway=10.61.12.1",
 	} {
 		if !strings.Contains(output.String(), want) {
 			t.Fatalf("gateway reminder missing %q:\n%s", want, output.String())

@@ -80,7 +80,7 @@ type minTimeMsg struct{}
 
 func (s screen) ready() bool { return s.minTime && s.completed == len(s.steps) }
 func (s screen) Init() tea.Cmd {
-	return tea.Tick(2*time.Second, func(time.Time) tea.Msg { return minTimeMsg{} })
+	return tea.Tick(time.Second, func(time.Time) tea.Msg { return minTimeMsg{} })
 }
 
 func (s screen) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

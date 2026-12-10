@@ -200,7 +200,9 @@ func autoDiscoverNetworkTargets(opts DiscoverOptions, targets []Target) ([]Targe
 	type targetProbe struct {
 		mgmt     []discoveredIPv4Address
 		items    []discoveredRDMAInterface
+		routes   []discoveredRDMARoute
 		decision nicdetect.Decision
+		topology *managementTopologyFacts
 	}
 	probes, probeErr := probeTargetsConcurrently(context.Background(), updated, func(ctx context.Context, target Target) (targetProbe, error) {
 		mgmtItems, err := discoverTargetManagementInterfaces(ctx, opts, target)
@@ -214,13 +216,21 @@ func autoDiscoverNetworkTargets(opts DiscoverOptions, targets []Target) ([]Targe
 		if len(items) == 0 {
 			return targetProbe{}, fmt.Errorf("discover found no IPv4 show_gids RDMA entries for %s", target.Name)
 		}
-		facts, err := discoverTargetNICFacts(ctx, opts, target, mgmtItems, items)
+		facts, topology, err := discoverTargetNICFacts(ctx, opts, target, mgmtItems, items)
 		if err != nil {
 			return targetProbe{}, err
 		}
 		decision := recommendDiscoveredNetwork(target, facts)
 		mgmtItems, items = enrichDiscoveryCandidates(mgmtItems, items, facts, decision)
-		return targetProbe{mgmt: mgmtItems, items: items, decision: decision}, nil
+		// Route collection is best effort: a host without policy routing, or a
+		// probe that fails, must leave the planned gateways untouched rather
+		// than abort an otherwise usable discovery.
+		routes, routeErr := discoverTargetRDMARoutes(ctx, opts, target)
+		if routeErr != nil {
+			fmt.Fprintf(opts.Output, "WARN discover routes %s: %v; RDMA gateways stay as planned\n", target.Name, routeErr)
+			routes = nil
+		}
+		return targetProbe{mgmt: mgmtItems, items: items, routes: routes, decision: decision, topology: topology}, nil
 	})
 	if probeErr != nil {
 		return nil, probeErr
@@ -232,6 +242,7 @@ func autoDiscoverNetworkTargets(opts DiscoverOptions, targets []Target) ([]Targe
 		mgmtDiscovered[updated[idx].Name] = probe.mgmt
 		discovered[updated[idx].Name] = probe.items
 		applyDiscoveryDecision(&updated[idx], probe.decision)
+		applyRDMARouteFacts(&updated[idx], probe.routes, opts.Output)
 		if len(probe.mgmt) > 0 && updated[idx].ManagementIface == "" {
 			for _, candidate := range probe.mgmt {
 				if candidate.IP == updated[idx].Address {
@@ -242,11 +253,33 @@ func autoDiscoverNetworkTargets(opts DiscoverOptions, targets []Target) ([]Targe
 			}
 		}
 		updated[idx].Management = append([]discoveredIPv4Address(nil), probe.mgmt...)
+		updated[idx].managementTopology = probe.topology
+		applyManagementFacts(&updated[idx])
+		resolveManagementTopology(&updated[idx], probe.topology)
 		fmt.Fprintf(opts.Output, "INFO discover network %s: confidence=%s, %s\n", updated[idx].Name, probe.decision.Confidence, strings.Join(probe.decision.Reasons, "; "))
 		fmt.Fprintf(opts.Output, "INFO discover management %s: mgmt_ip=%s\n", updated[idx].Name, updated[idx].Address)
+		if updated[idx].ManagementTopologyObserved {
+			if updated[idx].ManagementMode == spec.MgmtModeBond {
+				fmt.Fprintf(opts.Output, "INFO discover management topology %s: mode=bond target=%s member1=%s/%s member2=%s/%s\n",
+					updated[idx].Name, updated[idx].ManagementTargetName,
+					updated[idx].ManagementIface1, updated[idx].ManagementMAC1,
+					updated[idx].ManagementIface2, updated[idx].ManagementMAC2)
+			} else {
+				fmt.Fprintf(opts.Output, "INFO discover management topology %s: mode=single target=%s iface=%s/%s\n",
+					updated[idx].Name, updated[idx].ManagementTargetName,
+					updated[idx].ManagementIface1, updated[idx].ManagementMAC1)
+			}
+		}
+		// The unrecorded-NIC banner is advisory. It is printed inline here and
+		// again in the end-of-run summary so it cannot be scrolled past, and
+		// --yes does not suppress it.
+		printManagementTopologyNotices(opts.Output, updated[idx].ManagementNotices)
 		fmt.Fprintf(opts.Output, "INFO discover RDMA %s: %s\n", updated[idx].Name, describeDiscoveredRDMARecords(updated[idx].RDMA, probe.items))
 		if !opts.Confirm && !acceptableAutomaticDecision(probe.decision) {
 			return nil, fmt.Errorf("discover network classification for %s is %s (%s); --yes cannot accept an uncertain mapping, rerun interactively and select the management/RDMA bindings", updated[idx].Name, probe.decision.Confidence, strings.Join(probe.decision.Reasons, "; "))
+		}
+		if !opts.Confirm && updated[idx].ManagementTopologyAmbiguous {
+			return nil, fmt.Errorf("discover management topology for %s is ambiguous: %s; --yes cannot accept an uncertain mapping, rerun interactively and select the management binding", updated[idx].Name, updated[idx].ManagementTopologyAmbiguity)
 		}
 	}
 	if opts.Confirm {
@@ -257,6 +290,9 @@ func autoDiscoverNetworkTargets(opts DiscoverOptions, targets []Target) ([]Targe
 		updated = reviewed
 	}
 	printDiscoverGatewayReminders(opts.Output, updated)
+	// The unrecorded-NIC banner is repeated at the end of the run: this is the
+	// copy operations staff must not be able to scroll past.
+	printManagementTopologySummary(opts.Output, updated)
 	if opts.DryRun {
 		if strings.TrimSpace(opts.InventoryPath) != "" {
 			before, after, err := plannedInventoryRDMASlotChange(opts.InventoryPath, updated)
@@ -278,7 +314,38 @@ func autoDiscoverNetworkTargets(opts DiscoverOptions, targets []Target) ([]Targe
 		fmt.Fprintf(opts.Output, "INFO updated inventory network fields: %s\n", opts.InventoryPath)
 		fmt.Fprintln(opts.Output, "INFO bundle remains unchanged")
 	}
+	printDiscoverPlanningWarnings(opts.Output, opts.PlanningWarnings)
 	return updated, nil
+}
+
+// printManagementTopologySummary is the end-of-run copy of every unrecorded-NIC
+// notice. It is emitted on every path that reaches the end of discovery,
+// including dry-run, and is never suppressed by --yes.
+func printManagementTopologySummary(output io.Writer, targets []Target) {
+	var all []ManagementTopologyNotice
+	for _, target := range targets {
+		all = append(all, target.ManagementNotices...)
+	}
+	if len(all) == 0 {
+		return
+	}
+	fmt.Fprintln(output)
+	fmt.Fprintf(output, "########## DISCOVER SUMMARY: %d UNRECORDED MANAGEMENT NIC(S) NEED OPERATOR REVIEW ##########\n", len(all))
+	printManagementTopologyNotices(output, all)
+}
+
+// printDiscoverPlanningWarnings reports the planning fields that were still
+// missing when discovery started. They did not block the run because discovery
+// collects them from the target, but anything discovery could not observe must
+// stay visible: apply and plan still require a complete inventory.
+func printDiscoverPlanningWarnings(output io.Writer, warnings []string) {
+	if len(warnings) == 0 {
+		return
+	}
+	fmt.Fprintf(output, "WARN discover found %d planning field(s) not filled in; apply and plan still require them\n", len(warnings))
+	for _, warning := range warnings {
+		fmt.Fprintf(output, "WARN discover planning gap: %s\n", warning)
+	}
 }
 
 func plannedInventoryRDMASlotChange(path string, targets []Target) (int, int, error) {
@@ -317,9 +384,12 @@ func discoverTargetManagementInterfaces(ctx context.Context, opts DiscoverOption
 }
 
 type discoveredIPv4Address struct {
-	Iface            string
-	IP               string
-	Prefix           int
+	Iface  string
+	IP     string
+	Prefix int
+	// Gateway is the next hop of the default route whose dev is this
+	// interface. Empty when this interface does not carry the default route.
+	Gateway          string
 	MAC              string
 	Preferred        bool
 	Reason           string
@@ -338,6 +408,10 @@ func parseManagementIPDiscovery(output string) string {
 
 func parseManagementIPCandidates(output string) []discoveredIPv4Address {
 	defaultIfaces := map[string]bool{}
+	// The default route's next hop is the only trustworthy source for the
+	// management gateway on the target. It is keyed by interface so a gateway
+	// is never attributed to an interface that does not carry that route.
+	defaultGateways := map[string]string{}
 	var addrs []discoveredIPv4Address
 	inAddr := false
 	for _, line := range strings.Split(output, "\n") {
@@ -351,9 +425,20 @@ func parseManagementIPCandidates(output string) []discoveredIPv4Address {
 		}
 		fields := strings.Fields(line)
 		if !inAddr {
+			dev := ""
+			via := ""
 			for idx, field := range fields {
 				if field == "dev" && idx+1 < len(fields) {
-					defaultIfaces[fields[idx+1]] = true
+					dev = fields[idx+1]
+				}
+				if field == "via" && idx+1 < len(fields) {
+					via = fields[idx+1]
+				}
+			}
+			if dev != "" {
+				defaultIfaces[dev] = true
+				if via != "" && normalizedIPv4(via) != "" {
+					defaultGateways[dev] = via
 				}
 			}
 			continue
@@ -380,7 +465,7 @@ func parseManagementIPCandidates(output string) []discoveredIPv4Address {
 		if !usableDiscoveredIPv4(ip) {
 			continue
 		}
-		addrs = append(addrs, discoveredIPv4Address{Iface: iface, IP: ip, Prefix: prefix, Preferred: defaultIfaces[iface]})
+		addrs = append(addrs, discoveredIPv4Address{Iface: iface, IP: ip, Prefix: prefix, Gateway: defaultGateways[iface], Preferred: defaultIfaces[iface]})
 	}
 	if len(addrs) > 0 {
 		sort.Slice(addrs, func(i, j int) bool {
@@ -464,12 +549,13 @@ func runNetworkDiscoveryCommandContext(ctx context.Context, opts DiscoverOptions
 	return runCommandStreamingContext(ctx, opts.Bundle.Check, target, command, nil, nil)
 }
 
-func discoverTargetNICFacts(ctx context.Context, opts DiscoverOptions, target Target, mgmt []discoveredIPv4Address, rdma []discoveredRDMAInterface) ([]nicdetect.Facts, error) {
+func discoverTargetNICFacts(ctx context.Context, opts DiscoverOptions, target Target, mgmt []discoveredIPv4Address, rdma []discoveredRDMAInterface) ([]nicdetect.Facts, *managementTopologyFacts, error) {
 	output, err := runNetworkDiscoveryCommandContext(ctx, opts, target, nicFactDiscoveryCommand())
 	if err != nil {
-		return nil, fmt.Errorf("discover NIC hardware facts for %s: %w", target.Name, err)
+		return nil, nil, fmt.Errorf("discover NIC hardware facts for %s: %w", target.Name, err)
 	}
 	facts := parseNICFactDiscovery(output)
+	topology := parseManagementTopologyFacts(output, facts)
 	byName := map[string]int{}
 	for idx := range facts {
 		byName[strings.ToLower(facts[idx].Name)] = idx
@@ -501,7 +587,7 @@ func discoverTargetNICFacts(ctx context.Context, opts DiscoverOptions, target Ta
 		}
 		return facts[i].Name < facts[j].Name
 	})
-	return facts, nil
+	return facts, topology, nil
 }
 
 func nicFactDiscoveryCommand() string {
@@ -526,6 +612,25 @@ func nicFactDiscoveryCommand() string {
   devport=$(cat "$p/dev_port" 2>/dev/null || true)
   max=$(ethtool "$n" 2>/dev/null | awk '/Supported link modes:/{seen=1} seen{for(i=1;i<=NF;i++){if(match($i,/^[0-9]+base/)){v=substr($i,RSTART,RLENGTH-4)+0;if(v>m)m=v}}} /^Supported pause frame use:/{seen=0} END{print m+0}')
   printf 'NIC|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$n" "$mac" "$pci" "$driver" "$vendor" "$device" "$current" "$max" "$mtu" "$carrier" "$oper" "$phys" "$devport"
+done; for p in /sys/class/net/*; do
+  n=${p##*/}
+  [ "$n" = "lo" ] && continue
+  # Bond topology comes from sysfs only: an interface IS a bond when it owns a
+  # bonding/ directory, and its members are exactly what bonding/slaves lists.
+  # The member order of bonding/slaves is kernel-maintained and therefore
+  # stable across runs, so mgmt_iface1/mgmt_iface2 never flip.
+  slaves=""
+  if [ -d "$p/bonding" ]; then
+    slaves=$(cat "$p/bonding/slaves" 2>/dev/null || true)
+  fi
+  master=""
+  master_link=$(readlink "$p/master" 2>/dev/null || true)
+  if [ -n "$master_link" ]; then
+    master=${master_link##*/}
+  fi
+  if [ -n "$slaves" ] || [ -n "$master" ]; then
+    printf 'BOND|%s|%s|%s\n' "$n" "$slaves" "$master"
+  fi
 done`
 }
 
@@ -566,6 +671,61 @@ func parseNICFactDiscovery(output string) []nicdetect.Facts {
 	return facts
 }
 
+// managementTopologyFacts is the sysfs bond topology discovery observed on one
+// target. It is deliberately separate from nicdetect.Facts: nicdetect has no
+// bond concept, and teaching it one is out of scope. Everything here is a
+// fact read from /sys/class/net, never an inference from addresses.
+type managementTopologyFacts struct {
+	// SlavesByBond maps a bond device name to its member interface names, in
+	// the order bonding/slaves lists them.
+	SlavesByBond map[string][]string
+	// MasterByIface maps a member interface name to the bond device it belongs
+	// to. It is a cross-check for SlavesByBond, not the primary source.
+	MasterByIface map[string]string
+	// MACByIface maps an interface name to its own hardware address. Bond
+	// member MACs are what the inventory records, never the bond device MAC.
+	MACByIface map[string]string
+	// PCIByIface is only used as a deterministic tiebreak when a member name
+	// is unknown to the NIC facts.
+	PCIByIface map[string]string
+}
+
+// parseManagementTopologyFacts reads the BOND| lines the same remote command
+// emits as the NIC| lines, so no extra SSH round trip is needed.
+func parseManagementTopologyFacts(output string, facts []nicdetect.Facts) *managementTopologyFacts {
+	topology := &managementTopologyFacts{
+		SlavesByBond:  map[string][]string{},
+		MasterByIface: map[string]string{},
+		MACByIface:    map[string]string{},
+		PCIByIface:    map[string]string{},
+	}
+	for _, fact := range facts {
+		name := strings.TrimSpace(fact.Name)
+		if name == "" {
+			continue
+		}
+		topology.MACByIface[name] = strings.TrimSpace(fact.MAC)
+		topology.PCIByIface[name] = strings.TrimSpace(fact.PCI)
+	}
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), "|")
+		if len(fields) != 4 || fields[0] != "BOND" {
+			continue
+		}
+		name := strings.TrimSpace(fields[1])
+		if name == "" {
+			continue
+		}
+		if slaves := strings.Fields(fields[2]); len(slaves) > 0 {
+			topology.SlavesByBond[name] = slaves
+		}
+		if master := strings.TrimSpace(fields[3]); master != "" {
+			topology.MasterByIface[name] = master
+		}
+	}
+	return topology
+}
+
 func positiveInt(raw string) (int, bool) {
 	value, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || value <= 0 {
@@ -597,6 +757,207 @@ func normalizedIPv4(value string) string {
 		return ""
 	}
 	return ip.To4().String()
+}
+
+// applyManagementFacts copies the management prefix and gateway observed on the
+// target onto the target itself. The gateway is only taken from a candidate
+// whose interface is the selected management interface, because the default
+// route's next hop belongs to the interface that carries it. Nothing is
+// inferred when the facts are absent: an empty value must leave the planned
+// inventory value untouched.
+func applyManagementFacts(target *Target) {
+	iface := strings.TrimSpace(target.ManagementIface)
+	if iface == "" {
+		return
+	}
+	for _, candidate := range target.Management {
+		if candidate.Iface != iface {
+			continue
+		}
+		if candidate.Prefix > 0 {
+			target.ManagementPrefix = candidate.Prefix
+		}
+		if gateway := strings.TrimSpace(candidate.Gateway); gateway != "" {
+			target.ManagementGateway = gateway
+		}
+		return
+	}
+}
+
+// bondMemberOrder returns the member interfaces of a bond device in a stable
+// order: the kernel-maintained bonding/slaves order first, with PCI address and
+// then name as deterministic tiebreaks for any member the kernel listed in an
+// order we cannot otherwise pin down. Repeated runs must never flip
+// mgmt_iface1 and mgmt_iface2.
+func bondMemberOrder(topology *managementTopologyFacts, bond string) []string {
+	if topology == nil {
+		return nil
+	}
+	members := append([]string(nil), topology.SlavesByBond[bond]...)
+	if len(members) == 0 {
+		return nil
+	}
+	index := map[string]int{}
+	for idx, member := range members {
+		index[member] = idx
+	}
+	sort.SliceStable(members, func(i, j int) bool {
+		left, right := members[i], members[j]
+		if index[left] != index[right] {
+			return index[left] < index[right]
+		}
+		leftPCI, rightPCI := topology.PCIByIface[left], topology.PCIByIface[right]
+		if leftPCI != rightPCI {
+			return leftPCI < rightPCI
+		}
+		return left < right
+	})
+	return members
+}
+
+// resolveManagementTopology records the target's ACTUAL management topology into
+// the inventory slots, from sysfs facts only.
+//
+//   - The selected management device owns a bonding/ directory: it IS a bond.
+//     Record both member interfaces and their own MACs, mgmt_mode=bond, and
+//     mgmt_target_name = the real bond device name.
+//   - Otherwise the device is a plain NIC. Record it alone, mgmt_mode=single,
+//     and mgmt_target_name = that interface.
+//   - Another addressed management-capable NIC never turns a single NIC into a
+//     bond. It is reported as a notice for operator review instead.
+//
+// A topology that cannot be resolved unambiguously (a bond whose member MACs
+// could not be read, or a bond that is neither one nor two members) is marked
+// ambiguous so --yes still refuses it.
+func resolveManagementTopology(target *Target, topology *managementTopologyFacts) {
+	target.ManagementMode = ""
+	target.ManagementTargetName = ""
+	target.ManagementIface1 = ""
+	target.ManagementMAC1 = ""
+	target.ManagementIface2 = ""
+	target.ManagementMAC2 = ""
+	target.ManagementTopologyObserved = false
+	target.ManagementTopologyAmbiguous = false
+	target.ManagementTopologyAmbiguity = ""
+	target.ManagementNotices = nil
+
+	device := strings.TrimSpace(target.ManagementIface)
+	if device == "" || topology == nil {
+		return
+	}
+
+	if _, isBond := topology.SlavesByBond[device]; isBond {
+		members := bondMemberOrder(topology, device)
+		if len(members) != 2 {
+			target.ManagementTopologyAmbiguous = true
+			target.ManagementTopologyAmbiguity = fmt.Sprintf("bond %s has %d member(s); discover records a two-member management bond", device, len(members))
+			return
+		}
+		first, second := members[0], members[1]
+		firstMAC := strings.TrimSpace(topology.MACByIface[first])
+		secondMAC := strings.TrimSpace(topology.MACByIface[second])
+		if firstMAC == "" || secondMAC == "" {
+			target.ManagementTopologyAmbiguous = true
+			target.ManagementTopologyAmbiguity = fmt.Sprintf("bond %s member MACs could not be read (member1=%s mac=%q, member2=%s mac=%q)", device, first, firstMAC, second, secondMAC)
+			return
+		}
+		target.ManagementMode = spec.MgmtModeBond
+		target.ManagementTargetName = device
+		target.ManagementIface1 = first
+		target.ManagementMAC1 = firstMAC
+		target.ManagementIface2 = second
+		target.ManagementMAC2 = secondMAC
+		target.ManagementTopologyObserved = true
+		return
+	}
+
+	// A member of a bond that is not itself the selected device would record a
+	// half bond; refuse to guess which bond it belongs to.
+	if master, ok := topology.MasterByIface[device]; ok && strings.TrimSpace(master) != "" {
+		target.ManagementTopologyAmbiguous = true
+		target.ManagementTopologyAmbiguity = fmt.Sprintf("management interface %s is a member of bond %s, but the management address is not on the bond device itself", device, master)
+		return
+	}
+
+	mac := strings.TrimSpace(topology.MACByIface[device])
+	if mac == "" {
+		mac = strings.TrimSpace(target.ManagementMAC)
+	}
+	if mac == "" {
+		target.ManagementTopologyAmbiguous = true
+		target.ManagementTopologyAmbiguity = fmt.Sprintf("management interface %s has no readable MAC address", device)
+		return
+	}
+	target.ManagementMode = spec.MgmtModeSingle
+	target.ManagementTargetName = device
+	target.ManagementIface1 = device
+	target.ManagementMAC1 = mac
+	target.ManagementTopologyObserved = true
+
+	// Any OTHER addressed management-capable NIC is deliberately not recorded.
+	// Discover records what IS the management port; inventing a bond from two
+	// addressed NICs would misrepresent the machine.
+	recordedIP := ""
+	for _, candidate := range target.Management {
+		if candidate.Iface == device {
+			recordedIP = candidate.IP
+			break
+		}
+	}
+	seen := map[string]bool{}
+	for _, candidate := range target.Management {
+		name := strings.TrimSpace(candidate.Iface)
+		if name == "" || name == device || seen[name] {
+			continue
+		}
+		seen[name] = true
+		target.ManagementNotices = append(target.ManagementNotices, ManagementTopologyNotice{
+			Host:          target.Name,
+			RecordedIface: device,
+			RecordedIP:    recordedIP,
+			SkippedIface:  name,
+			SkippedIP:     candidate.IP,
+			SkippedPrefix: candidate.Prefix,
+		})
+	}
+}
+
+// printManagementTopologyNotices renders the notice that a second addressed
+// management-capable NIC was deliberately not recorded. It is a banner, not a
+// WARN line in the stream: operations staff must not scroll past it, and --yes
+// does not suppress it. It is advisory and never fails the run.
+func printManagementTopologyNotices(output io.Writer, notices []ManagementTopologyNotice) {
+	for _, notice := range notices {
+		recorded := notice.RecordedIface
+		if notice.RecordedIP != "" {
+			recorded = fmt.Sprintf("%s (%s)", notice.RecordedIface, notice.RecordedIP)
+		}
+		skipped := notice.SkippedIface
+		if notice.SkippedIP != "" {
+			if notice.SkippedPrefix > 0 {
+				skipped = fmt.Sprintf("%s (%s/%d)", notice.SkippedIface, notice.SkippedIP, notice.SkippedPrefix)
+			} else {
+				skipped = fmt.Sprintf("%s (%s)", notice.SkippedIface, notice.SkippedIP)
+			}
+		}
+		fmt.Fprintln(output)
+		fmt.Fprintln(output, "================================================================================")
+		fmt.Fprintln(output, "ATTENTION - OPERATOR REVIEW REQUIRED: UNRECORDED MANAGEMENT NIC")
+		fmt.Fprintln(output, "================================================================================")
+		fmt.Fprintf(output, "  host:                %s\n", notice.Host)
+		fmt.Fprintf(output, "  recorded management: %s\n", recorded)
+		fmt.Fprintf(output, "  NOT recorded:        %s\n", skipped)
+		fmt.Fprintln(output)
+		fmt.Fprintln(output, "  The interface above IS addressed on the target and is management-capable,")
+		fmt.Fprintln(output, "  but it was deliberately NOT written into the inventory. Discover records")
+		fmt.Fprintln(output, "  only the interface that actually carries the management role; two")
+		fmt.Fprintln(output, "  addressed NICs are not a bond and are never invented into one.")
+		fmt.Fprintln(output)
+		fmt.Fprintln(output, "  Review this machine and decide whether the second NIC must become part of")
+		fmt.Fprintln(output, "  the management topology. This notice is advisory and does not fail the run.")
+		fmt.Fprintln(output, "================================================================================")
+		fmt.Fprintln(output)
+	}
 }
 
 func recommendDiscoveredNetwork(target Target, facts []nicdetect.Facts) nicdetect.Decision {
@@ -652,16 +1013,24 @@ func applyDiscoveryDecision(target *Target, decision nicdetect.Decision) {
 	}
 }
 
+// printDiscoverGatewayReminders reports every slot whose gateway still needs a
+// human decision. Discovery now reads gateways from the target's routing
+// tables, so an unset gateway means no fact was observed rather than that
+// discovery never looked.
 func printDiscoverGatewayReminders(output io.Writer, targets []Target) {
-	fmt.Fprintln(output, "WARN discover does not verify per-interface gateways; check each rdmaN_gateway against the confirmed slot/IP before applying network configuration")
+	missing := false
 	for _, target := range targets {
 		for idx, item := range target.RDMA {
 			gateway := strings.TrimSpace(item.Gateway)
 			if gateway == "" {
-				gateway = "(not set in inventory)"
+				gateway = "(not observed on the target)"
+				missing = true
 			}
-			fmt.Fprintf(output, "WARN discover gateway %s rdma%d iface=%s ip=%s inventory_gateway=%s\n", target.Name, idx+1, item.Name, item.IP, gateway)
+			fmt.Fprintf(output, "WARN discover gateway %s rdma%d iface=%s ip=%s gateway=%s\n", target.Name, idx+1, item.Name, item.IP, gateway)
 		}
+	}
+	if missing {
+		fmt.Fprintln(output, "WARN discover could not observe every rdmaN_gateway; fill the remaining slots before apply, which requires them")
 	}
 }
 
@@ -896,6 +1265,31 @@ func updateDelimitedInventoryRDMAWithChange(path string, targets []Target) (int,
 		headerIndex[key] = len(header)
 		header = append(header, key)
 	}
+	// The management prefix/gateway columns are only added when a fact was
+	// actually observed on a target, so an inventory that discover cannot
+	// enrich keeps its original shape.
+	if anyTargetHasManagementFacts(targets) {
+		for _, key := range []string{"mgmt_prefix", "mgmt_gateway"} {
+			if _, ok := headerIndex[key]; ok {
+				continue
+			}
+			headerIndex[key] = len(header)
+			header = append(header, key)
+		}
+	}
+	// The management topology columns are standard inventory schema columns
+	// (mgmt_mode, mgmt_target_name, mgmt_iface1/2, mgmt_mac1/2). They are only
+	// appended when discovery actually resolved a topology, so an inventory
+	// discover cannot enrich keeps its original header shape.
+	if anyTargetHasManagementTopology(targets) {
+		for _, key := range []string{"mgmt_mode", "mgmt_target_name", "mgmt_iface1", "mgmt_mac1", "mgmt_iface2", "mgmt_mac2"} {
+			if _, ok := headerIndex[key]; ok {
+				continue
+			}
+			headerIndex[key] = len(header)
+			header = append(header, key)
+		}
+	}
 	beforeSlots := inventoryRDMAHeaderSlots(header)
 	maxRDMA := 0
 	for _, target := range targets {
@@ -956,6 +1350,30 @@ func updateDelimitedInventoryRDMAWithChange(path string, targets []Target) (int,
 		afterSlots = maxRDMA
 	}
 	return beforeSlots, afterSlots, nil
+}
+
+// anyTargetHasManagementFacts reports whether discovery observed a management
+// prefix or gateway on at least one target. Without an observed fact there is
+// nothing to write back, and the inventory header must stay as it was.
+func anyTargetHasManagementFacts(targets []Target) bool {
+	for _, target := range targets {
+		if target.ManagementPrefix > 0 || strings.TrimSpace(target.ManagementGateway) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// anyTargetHasManagementTopology reports whether discovery resolved a real
+// management topology on at least one target. Without an observed topology
+// there is nothing to write back and the inventory header must stay as it was.
+func anyTargetHasManagementTopology(targets []Target) bool {
+	for _, target := range targets {
+		if target.ManagementTopologyObserved {
+			return true
+		}
+	}
+	return false
 }
 
 func inventoryRDMAHeaderSlots(header []string) int {
@@ -1106,8 +1524,18 @@ func writeTargetInventoryFields(row []string, headerIndex map[string]int, target
 	if !target.ExplicitIdentity {
 		setFirstExistingInventoryField(row, headerIndex, []string{"hostname", "node", "machine"}, firstNonEmpty(target.DiscoveredHostname, target.ExpectedHostname, target.Name))
 	}
-	setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_iface1", "mgmt_port1"}, target.ManagementIface)
-	setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_mac1", "mgmt_port1_mac"}, target.ManagementMAC)
+	// An observed fact overwrites the inventory value; an unobserved one leaves
+	// the planned value alone, so a human-confirmed plan is never blanked.
+	if target.ManagementPrefix > 0 {
+		setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_prefix"}, strconv.Itoa(target.ManagementPrefix))
+	}
+	if strings.TrimSpace(target.ManagementGateway) != "" {
+		setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_gateway"}, target.ManagementGateway)
+	}
+	// mgmt_iface1/mgmt_mac1 are written here as well as by
+	// writeManagementTopologyFields, because a target whose topology could not
+	// be resolved must still record the interface that carries management.
+	writeManagementTopologyFields(row, headerIndex, target)
 	if target.DeleteUnmatchedRDMA || !target.PreserveUnmatchedRDMA {
 		for key, column := range headerIndex {
 			slot, ok := inventoryRDMASlot(key)
@@ -1135,6 +1563,34 @@ func writeTargetInventoryFields(row []string, headerIndex map[string]int, target
 			}
 		}
 	}
+}
+
+// writeManagementTopologyFields records the target's actual management topology.
+//
+// Discover records what IS on the machine, so a resolved topology overwrites the
+// inventory slots. This is the one authorized exception to "never blank a
+// non-empty value": when the observed mode is single, a pre-existing
+// mgmt_iface2/mgmt_mac2 pair is CLEARED, because a stale bond pair left in the
+// CSV would make spec.ResolveMachine reject the row or derive the wrong mode.
+//
+// Nothing is written when no topology was observed; an unresolved target keeps
+// whatever the operator planned.
+func writeManagementTopologyFields(row []string, headerIndex map[string]int, target Target) {
+	if !target.ManagementTopologyObserved {
+		// No topology was resolved, so keep the historical behavior: record the
+		// interface that carries management and leave every other slot alone.
+		setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_iface1", "mgmt_port1"}, target.ManagementIface)
+		setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_mac1", "mgmt_port1_mac"}, target.ManagementMAC)
+		return
+	}
+	setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_mode", "management_mode"}, target.ManagementMode)
+	setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_target_name", "management_target_name"}, target.ManagementTargetName)
+	setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_iface1", "mgmt_port1"}, target.ManagementIface1)
+	setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_mac1", "mgmt_port1_mac"}, target.ManagementMAC1)
+	// The second slot is written verbatim, empty included: a single-mode machine
+	// must not keep a stale bond member.
+	setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_iface2", "mgmt_port2"}, target.ManagementIface2)
+	setFirstExistingInventoryField(row, headerIndex, []string{"mgmt_mac2", "mgmt_port2_mac"}, target.ManagementMAC2)
 }
 
 func inventoryRDMASlot(key string) (int, bool) {
@@ -1211,4 +1667,321 @@ func terminalFile(file *os.File) bool {
 		return false
 	}
 	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+// discoveredRDMARoute is the routing fact discovery observed for one RDMA
+// interface. Gateway and Table are only set when a route whose dev is that very
+// interface exists, so an empty value always means "not observed" and never
+// overwrites a human-confirmed planning value.
+type discoveredRDMARoute struct {
+	Iface   string
+	IP      string
+	Gateway string
+	Table   string
+	Source  string
+}
+
+// rdmaRouteDiscoveryCommand collects every routing fact in one round trip.
+// `ip route show table all` dumps the main table and every policy table, so a
+// second SSH call is not needed to read a policy table discovered from
+// `ip rule show`. `route -n` is a cross-check for hosts without iproute2.
+func rdmaRouteDiscoveryCommand() string {
+	return strings.Join([]string{
+		"ip -o -4 rule show 2>/dev/null || true",
+		"printf '\\n--RULES--\\n'",
+		"ip -o -4 route show table all 2>/dev/null || true",
+		"printf '\\n--ROUTES--\\n'",
+		"route -n 2>/dev/null || true",
+	}, "; ")
+}
+
+func discoverTargetRDMARoutes(ctx context.Context, opts DiscoverOptions, target Target) ([]discoveredRDMARoute, error) {
+	output, err := runNetworkDiscoveryCommandContext(ctx, opts, target, rdmaRouteDiscoveryCommand())
+	if err != nil {
+		return nil, fmt.Errorf("discover RDMA routes for %s: %w", target.Name, err)
+	}
+	return parseRDMARouteDiscovery(output), nil
+}
+
+// ipRoute is one parsed `ip -o -4 route show` line.
+type ipRoute struct {
+	Prefix  string
+	Via     string
+	Dev     string
+	Table   string
+	Src     string
+	OnLink  bool
+	Default bool
+}
+
+// ipRule is one parsed `ip -o -4 rule show` line.
+type ipRule struct {
+	From string
+	Oif  string
+	// Table is the numeric table id; named tables (main/local/default) are
+	// skipped because no RDMA policy route can live in them.
+	Table string
+}
+
+func parseIPRules(section string) []ipRule {
+	var rules []ipRule
+	for _, line := range strings.Split(section, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		rule := ipRule{}
+		for idx, field := range fields {
+			switch field {
+			case "from":
+				if idx+1 < len(fields) {
+					rule.From = fields[idx+1]
+				}
+			case "oif":
+				if idx+1 < len(fields) {
+					rule.Oif = fields[idx+1]
+				}
+			case "lookup", "table":
+				if idx+1 < len(fields) && isNumericTableID(fields[idx+1]) {
+					rule.Table = fields[idx+1]
+				}
+			}
+		}
+		if rule.Table == "" {
+			continue
+		}
+		rules = append(rules, rule)
+	}
+	return rules
+}
+
+func isNumericTableID(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseIPRoutes(section string) []ipRoute {
+	var routes []ipRoute
+	for _, line := range strings.Split(section, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		route := ipRoute{Prefix: fields[0], Default: fields[0] == "default"}
+		for idx, field := range fields {
+			switch field {
+			case "via":
+				if idx+1 < len(fields) && normalizedIPv4(fields[idx+1]) != "" {
+					route.Via = fields[idx+1]
+				}
+			case "dev":
+				if idx+1 < len(fields) {
+					route.Dev = fields[idx+1]
+				}
+			case "table":
+				if idx+1 < len(fields) && isNumericTableID(fields[idx+1]) {
+					route.Table = fields[idx+1]
+				}
+			case "src":
+				if idx+1 < len(fields) {
+					route.Src = fields[idx+1]
+				}
+			}
+		}
+		if route.Table == "" {
+			// `ip route show table all` omits the table token for the main table.
+			route.Table = "main"
+		}
+		if route.Dev == "" {
+			continue
+		}
+		routes = append(routes, route)
+	}
+	return routes
+}
+
+// legacyRoute is one parsed `route -n` row.
+type legacyRoute struct {
+	Destination string
+	Gateway     string
+	Flags       string
+	Iface       string
+}
+
+func parseLegacyRoutes(section string) []legacyRoute {
+	var routes []legacyRoute
+	for _, line := range strings.Split(section, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 8 {
+			continue
+		}
+		if strings.EqualFold(fields[0], "Destination") {
+			continue
+		}
+		routes = append(routes, legacyRoute{
+			Destination: fields[0],
+			Gateway:     fields[1],
+			Flags:       fields[3],
+			Iface:       fields[7],
+		})
+	}
+	return routes
+}
+
+// parseRDMARouteDiscovery resolves a per-interface gateway and routing table
+// from the combined discovery output. The chain is strictly fact-based:
+//
+//  1. policy routing: a rule matching the slot IP or the slot interface selects
+//     a table, and that table's `default via` on the slot interface is used;
+//  2. a main-table route for the slot's own subnet with an explicit `via` on
+//     the slot interface;
+//  3. the main-table default route, but only when its dev is the slot
+//     interface;
+//  4. `route -n`, ignoring on-link rows (no `G` flag) whose Gateway column
+//     holds the host's own address.
+//
+// A route whose dev is a different interface is never used: filling the
+// management default gateway into an RDMA slot would be a fabricated fact.
+func parseRDMARouteDiscovery(output string) []discoveredRDMARoute {
+	sections := map[string]string{}
+	current := "rules"
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch trimmed {
+		case "--RULES--":
+			current = "routes"
+			continue
+		case "--ROUTES--":
+			current = "legacy"
+			continue
+		}
+		sections[current] += line + "\n"
+	}
+	rules := parseIPRules(sections["rules"])
+	routes := parseIPRoutes(sections["routes"])
+	legacy := parseLegacyRoutes(sections["legacy"])
+
+	byIface := map[string]*discoveredRDMARoute{}
+	add := func(iface, ip, gateway, table, source string) {
+		if strings.TrimSpace(iface) == "" || strings.TrimSpace(gateway) == "" {
+			return
+		}
+		key := strings.ToLower(iface)
+		if existing, ok := byIface[key]; ok {
+			// Policy routing outranks the main-table fallbacks.
+			if existing.Source == "policy-rule" {
+				return
+			}
+			if source != "policy-rule" {
+				return
+			}
+		}
+		byIface[key] = &discoveredRDMARoute{Iface: iface, IP: ip, Gateway: gateway, Table: table, Source: source}
+	}
+
+	for _, rule := range rules {
+		for _, route := range routes {
+			if route.Table != rule.Table || route.Via == "" {
+				continue
+			}
+			if !route.Default {
+				continue
+			}
+			if rule.Oif != "" && rule.Oif != route.Dev {
+				continue
+			}
+			add(route.Dev, rule.From, route.Via, rule.Table, "policy-rule")
+		}
+	}
+
+	for _, route := range routes {
+		if route.Table != "main" || route.Via == "" {
+			continue
+		}
+		if route.Default {
+			add(route.Dev, "", route.Via, "", "main-default")
+			continue
+		}
+		if _, _, err := net.ParseCIDR(route.Prefix); err != nil {
+			continue
+		}
+		add(route.Dev, "", route.Via, "", "main-subnet")
+	}
+
+	for _, route := range legacy {
+		// An on-link row repeats the host's own address in the Gateway column and
+		// carries no `G` flag. That is not a next hop.
+		if !strings.Contains(route.Flags, "G") {
+			continue
+		}
+		if normalizedIPv4(route.Gateway) == "" {
+			continue
+		}
+		source := "route-n"
+		if route.Destination == "0.0.0.0" {
+			source = "route-n-default"
+		}
+		add(route.Iface, "", route.Gateway, "", source)
+	}
+
+	out := make([]discoveredRDMARoute, 0, len(byIface))
+	for _, item := range byIface {
+		out = append(out, *item)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Iface < out[j].Iface })
+	return out
+}
+
+// applyRDMARouteFacts writes observed gateways and tables onto the target's
+// RDMA slots. Only a slot whose interface carries a matching route is touched,
+// and a discovered fact overwrites the existing value while an absent fact
+// leaves it alone.
+func applyRDMARouteFacts(target *Target, routes []discoveredRDMARoute, output io.Writer) {
+	if len(routes) == 0 {
+		return
+	}
+	byIface := map[string]discoveredRDMARoute{}
+	for _, route := range routes {
+		byIface[strings.ToLower(strings.TrimSpace(route.Iface))] = route
+	}
+	for idx := range target.RDMA {
+		slot := &target.RDMA[idx]
+		route, ok := byIface[strings.ToLower(strings.TrimSpace(slot.Name))]
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(route.Gateway) != "" && route.Gateway != strings.TrimSpace(slot.Gateway) {
+			if previous := strings.TrimSpace(slot.Gateway); previous != "" {
+				fmt.Fprintf(output, "INFO discover gateway %s rdma%d: %s -> %s (%s)\n", target.Name, idx+1, previous, route.Gateway, route.Source)
+			} else {
+				fmt.Fprintf(output, "INFO discover gateway %s rdma%d: %s (%s)\n", target.Name, idx+1, route.Gateway, route.Source)
+			}
+			slot.Gateway = route.Gateway
+		}
+		if strings.TrimSpace(route.Table) != "" && route.Table != strings.TrimSpace(slot.Table) {
+			if previous := strings.TrimSpace(slot.Table); previous != "" {
+				fmt.Fprintf(output, "INFO discover table %s rdma%d: %s -> %s (ip rule)\n", target.Name, idx+1, previous, route.Table)
+			}
+			slot.Table = route.Table
+		}
+	}
+}
+
+// rdmaRouteFactFor returns the observed route for one interface name.
+func rdmaRouteFactFor(routes []discoveredRDMARoute, iface string) (discoveredRDMARoute, bool) {
+	key := strings.ToLower(strings.TrimSpace(iface))
+	for _, route := range routes {
+		if strings.ToLower(strings.TrimSpace(route.Iface)) == key {
+			return route, true
+		}
+	}
+	return discoveredRDMARoute{}, false
 }

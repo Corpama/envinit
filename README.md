@@ -105,13 +105,50 @@ data/profiles/
     └── single_rpm/
 ```
 
+### 2.1 自行编译与版本号注入
+
+现场需要自行编译时，在仓库根目录执行。`env_init` 的版本号**不是**环境变量，而是通过 `-ldflags -X` 注入的包级变量 `main.releaseVersion`（`cmd/envinit/main.go`）。不注入时默认值为 `development`：
+
+```bash
+# 不注入版本号
+go build -o env_init ./cmd/envinit
+./env_init --version            # → env_init development
+
+# 注入版本号
+go build -ldflags "-X main.releaseVersion=v1.2.3" -o env_init ./cmd/envinit
+./env_init --version            # → env_init v1.2.3
+```
+
+版本值不做格式校验，可任意指定。用 Git 描述作为版本号时：
+
+```bash
+go build -ldflags "-X main.releaseVersion=$(git describe --tags --always --dirty)" -o env_init ./cmd/envinit
+```
+
+工作区有未提交改动时，`git describe --dirty` 会带 `-dirty` 后缀，可据此判断二进制并非来自干净 tag。
+
+目标机是 Linux，macOS/Windows 上需交叉编译：
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath \
+    -ldflags "-X main.releaseVersion=$(git describe --tags --always --dirty)" \
+    -o env_init ./cmd/envinit
+```
+
+- `CGO_ENABLED=0`：产出静态二进制，避免目标机 glibc 版本不一致。
+- `-trimpath`：去掉本地构建路径，避免把开发机目录编进二进制；发布脚本 `scripts/github-release.sh` 同样使用该参数。
+- ARM64 把 `GOARCH=amd64` 换成 `GOARCH=arm64`、输出名改为 `env_init_arch`。可编译不等于可交付：当前正式 profile 只有 Ubuntu/Kylin **x86_64**，不能把 x86-64 的 OFED/XRE/XDR 包用于 ARM 服务器。
+
+`env_init --version` 和 `-version` 都会打印版本并以退出码 `0` 结束（见 [4.7 退出码](#47-退出码)）。发布脚本在构建后会用 `test "$(./env_init --version)" = "env_init ${RELEASE_TAG}"` 断言注入生效。
+
 长期物料位于腾讯云 COS 的 `env_init/data/profiles/<profile>/`。发版时只列举对象元数据，为每个 profile 生成带 SHA256 摘要的 `materials.json` 索引，不下载或重新打包大文件。
 
 新 downloader 通过腾讯云 COS Go SDK 匿名读取 base、规划模板、索引和物料，按索引将文件组装到 `data/`。现场只需能通过 HTTPS 访问 `wxq-1318169049.cos.ap-guangzhou.myqcloud.com`，无需桶的列举权限或 AList 账号。仅旧 manifest 继续使用 AList。
 
 ## 3. 下载器和 profile 选择
 
-`downloader` 和 `env_init` 在交互终端显示启动页。进度按当前命令已完成的准备步骤计算：例如 `plan` 加载 bundle 和机器规划表，downloader 读取并解析发布清单。准备完成后显示「启动就绪」；启动页至少展示约 2 秒，加载较慢时等到实际完成再进入命令。物料下载进度在下载阶段单独显示。帮助、列出 profile、纯文本模式和管道/重定向会跳过启动页。设置 `ENVINIT_NO_SPLASH=1` 可关闭启动页。
+`downloader` 和 `env_init` 在交互终端显示启动页。进度按当前命令已完成的准备步骤计算：例如 `plan` 加载 bundle 和机器规划表，downloader 读取并解析发布清单。准备完成后显示「启动就绪」；启动页至少展示约 1 秒，加载较慢时等到实际完成再进入命令。物料下载进度在下载阶段单独显示。裸跑 `env_init`（无参数，直接打印用法）、帮助、列出 profile、纯文本模式和管道/重定向会跳过启动页。设置 `ENVINIT_NO_SPLASH=1` 可关闭启动页。
 
 发布包中的下载器会读取内置 manifest，让用户选择本次交付要拉取的系统 profile。交互式环境下直接运行下载器，会进入统一的 Bubble Tea TUI：可用方向键选择 profile，Enter 开始下载，界面会显示当前阶段、目录、总体进度、物料字节数和文件数。使用 `--profile`、管道或自动化环境时继续使用文本模式：
 

@@ -111,6 +111,12 @@ func reviewTargets(review *networkDiscoveryReview) []Target {
 			target.Address = item.Mgmt[item.MgmtChoice].IP
 			target.ManagementIface = item.Mgmt[item.MgmtChoice].Iface
 			target.ManagementMAC = item.Mgmt[item.MgmtChoice].MAC
+			// A re-selection changes which device carries management, so the
+			// recorded topology is recomputed from the sysfs facts instead of
+			// keeping the one resolved for the previous selection.
+			target.Management = append([]discoveredIPv4Address(nil), item.Mgmt...)
+			applyManagementFacts(&target)
+			resolveManagementTopology(&target, target.managementTopology)
 		}
 		if target.DiscoveredHostname != "" && !target.ExplicitIdentity {
 			target.Name = target.DiscoveredHostname

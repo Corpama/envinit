@@ -129,7 +129,13 @@ func (a *App) loadApplyProgress(fingerprint string) (applyProgress, error) {
 		return progress, nil
 	}
 	if len(saved.ResolvedNICs) > 0 {
-		if current := a.fingerprintNICs(); !equalStringSlices(saved.ResolvedNICs, current) {
+		// A run that does not touch NIC binding has no confirmed bindings, so
+		// fingerprintNICs() returns nothing. That is an unavailable observation,
+		// not a changed mapping: refusing the saved progress here would discard a
+		// split-stage resume. The network stage always revalidates on resume
+		// (see runStagesWithProgress), so an unverified fingerprint cannot skip
+		// NIC safety.
+		if current := a.fingerprintNICs(); len(current) > 0 && !equalStringSlices(saved.ResolvedNICs, current) {
 			a.logf("ignore saved apply progress because the resolved physical NIC mapping changed; start from software")
 			return progress, nil
 		}
@@ -156,7 +162,14 @@ func (a *App) loadApplyProgress(fingerprint string) (applyProgress, error) {
 
 func (a *App) saveApplyProgress(progress applyProgress) error {
 	progress.Version = applyProgressVersion
-	progress.ResolvedNICs = a.fingerprintNICs()
+	// Only record a fingerprint this run can actually observe. A run without the
+	// network and udev stages has no confirmed bindings, and overwriting the
+	// saved value with an empty one would drop the mapping an earlier run
+	// recorded, so a later resume would lose its NIC-change guard. An
+	// unavailable fingerprint preserves the saved value instead.
+	if current := a.fingerprintNICs(); len(current) > 0 {
+		progress.ResolvedNICs = current
+	}
 	progress.UpdatedAt = a.applyProgressNow().UTC().Format(time.RFC3339)
 	data, err := json.MarshalIndent(progress, "", "  ")
 	if err != nil {
