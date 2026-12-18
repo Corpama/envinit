@@ -34,3 +34,8 @@ env_tool/data/
 !/build/mpich-5.0.1/build-kylin.sh
 !/build/mpich-5.0.1/container-build.sh
 !/build/mpich-5.0.1/hello.c
+
+# BEGIN oh-my-opencode-slim worktrees
+.slim/worktrees/
+.slim/worktrees.json
+# END oh-my-opencode-slim worktrees
