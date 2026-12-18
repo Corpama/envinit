@@ -53,6 +53,11 @@ func (a *App) readNetworkTransactionFile() *networkTransaction {
 // restoreSuspendedNetworkFiles puts the route replay scripts back and clears the
 // in-progress marker. It is safe to call repeatedly and never touches live
 // addressing; the automatic rollback timer owns runtime recovery.
+//
+// The marker is cleared only when every suspended file is back. An incomplete
+// restore is exactly the interrupted-run case the marker exists to report, so
+// clearing it anyway would claim the change finished while the transaction and
+// the pending-work record still say otherwise.
 func (a *App) restoreSuspendedNetworkFiles() error {
 	if a.DryRun {
 		return nil
@@ -72,8 +77,11 @@ func (a *App) restoreSuspendedNetworkFiles() error {
 			a.logf("restored suspended route replay file %s", path)
 		}
 	}
-	if err := os.Remove(a.targetPath(networkChangingSentinel)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		pending = append(pending, fmt.Sprintf("%s: %v", networkChangingSentinel, err))
+	// Only a complete restore may clear the marker; see the comment above.
+	if len(pending) == 0 {
+		if err := os.Remove(a.targetPath(networkChangingSentinel)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			pending = append(pending, fmt.Sprintf("%s: %v", networkChangingSentinel, err))
+		}
 	}
 	if len(pending) > 0 {
 		if err := a.writeNetworkRestoreTodo("automatic restore did not complete", pending); err != nil {

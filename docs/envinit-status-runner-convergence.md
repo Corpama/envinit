@@ -289,21 +289,32 @@ if 有 pending { 写 todo；返回错误 }
   - `network_restore_test.go:18-46` 与 `:48-62` 断言的是**成功**恢复后 sentinel 必须消失，§8.3 保持这一行为。
 - **风险**：改的是"阻止 apply 的那条恢复链"上的代码。改动本身只有几行，但必须跑全量 runner 测试。
 
-### 8.5 待确认
+### 8.5 已决策与落地记录
 
-这一条**尚未拍板**。两个选项：
+**已决策（2026-12-18，用户拍板）：按 §8.3 改成失败时保留 sentinel。**
 
-1. 按 §8.3 改成失败时保留 sentinel（与设计意图一致，改动小）。
-2. 保留现状，把 §8.2 的组合写进 `docs/envinit-reset-state-design.md` 作为已知行为。
+已落地：`internal/runner/network_restore.go` 的 `restoreSuspendedNetworkFiles()` 只在写回没有 pending 时才删 sentinel；sentinel 自身的删除失败仍计入 pending。函数注释写明了理由。
 
-倾向 1。
+新增测试 `TestRestoreKeepsMarkerWhenASuspendedFileCannotBeWritten`（`internal/runner/network_restore_test.go`）：写回目标不可写时，sentinel、事务、待办记录三者都必须还在。
+
+**mutation check**：把门控改成无条件删除后，该测试以 `the in-progress marker was cleared by an incomplete restore` 失败；改回通过。既有测试不受影响：`TestRestoreTodoIsWrittenWhenARestoreFails`（sentinel 是目录、删不掉）仍写入待办；`TestRestoreSuspendedNetworkFilesRestoresScriptsAndClearsMarker` 与 `TestStartupRecoveryRestoresAndReportsPendingWork`（成功路径）仍要求 sentinel 消失。
+
+**reset-state 的表现随之更一致**：它在写回失败时本来就提前返回、一个文件都不删（`reset_state_targets.go:349-356`），现在 sentinel 也不会被 `restoreSuspendedNetworkFiles()` 顺手删掉，于是三个文件一致地都还在。
+
+**没有引入新的卡死状态**：开跑前的检查是 sentinel 或 todo 任一存在即触发恢复（`network_restore.go:103-107`），原先 todo 已经在兜底，现在只是多了一个同样指向"没做完"的信号。
 
 ---
 
 ## 9. 待确认问题
 
-1. 共享包的名字与位置：`internal/stateeval`？还是挂在既有包下？
-2. 阶段 2 的搬运顺序是否按 §5.3 的风险排序执行，还是先搬"漂移后果最严重"的那几个（闸门判定、指纹）？
-3. §8 的 sentinel 修复是否与本方案同期实施，还是单独一次提交？
-4. status 输出里的 `source` 字段在收敛后指向 `stateeval` 还是保留指向 runner？运维可能已经习惯按 runner 的行号去查代码。
-5. 是否需要给收敛加一个"副本残留"的持续检查（例如 §5.5 的测试顺带扫描 `internal/status` 里是否出现新的 replica 标注）？
+**已决策（2026-12-18，用户逐条拍板）**：
+
+| # | 问题 | 决策 |
+| --- | --- | --- |
+| 1 | 共享包的名字与位置 | **新建 `internal/stateeval`**，不挂既有包。塞进 `internal/runner` 等于让 status import runner（正是要避免的）；塞进 `internal/spec` 会把"状态文件判定"和"配置解析"混在一起。 |
+| 2 | 阶段 2 的搬运顺序 | **按 §5.3 的风险从低到高**（格式小工具 → sysfs 只读 → 机器匹配 → 指纹 → 闸门判定）。闸门和指纹的漂移后果最严重，但也最不适合当这套"抽函数 + 薄包装 + mutation check"流程的第一个试验品。 |
+| 3 | §8 的 sentinel 修复是否同期实施 | **单独一次提交，先做**。它与收敛无关、改动小、影响面明确；混进收敛会让那次大改的 diff 更难审。已落地，见 §8.5。 |
+| 4 | `source` 字段收敛后指向哪 | **指向判定现在真正所在的位置**：搬走的指向 `stateeval`，留在 runner 的（拓扑那类内联了探测的）继续指向 runner。**并加防陈旧检查**：`internal/status` 现在有 123 处手写的 runner `file:line` 字符串，runner 一改行号就静默失效，运维照着翻会翻到错的行。 |
+| 5 | 是否加"副本残留"的持续检查 | **加，但不用"扫描 replica 标注"做判据**（现在有 21 处这类注释，靠注释判断等于靠自觉）。改成三条结构性检查：`internal/status` 不 import `internal/runner`；`internal/stateeval` 里不出现写操作与 `exec.Command`；第 4 条的行号有效性（文件存在、行号不超出文件长度）。 |
+
+本方案的实施（§5 的阶段 0-5）在 sentinel 提交之后进行。

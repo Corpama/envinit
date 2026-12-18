@@ -181,3 +181,41 @@ func TestRestoreTodoIsWrittenWhenARestoreFails(t *testing.T) {
 		t.Fatalf("pending-work record has no items: %s", data)
 	}
 }
+
+// An incomplete restore is exactly the interrupted-run case the in-progress
+// marker exists to report, so the marker must survive it: clearing it anyway
+// would claim the change finished while the transaction and the pending-work
+// record still say otherwise.
+func TestRestoreKeepsMarkerWhenASuspendedFileCannotBeWritten(t *testing.T) {
+	a := restoreApp(t)
+	script := a.routeScriptPath("xgbe1")
+	// The parent directory of the restore target is a regular file, so the
+	// write-back cannot succeed for any user.
+	parent := filepath.Dir(script)
+	if err := os.MkdirAll(a.targetPath(filepath.Dir(parent)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.targetPath(parent), []byte("not a directory\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWriteFile(a.targetPath(networkChangingSentinel), []byte("network apply\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tx := networkTransaction{Version: 1, RestoreFiles: map[string]string{script: "#!/bin/sh\nip route add original\n"}}
+	if err := a.writeNetworkState(networkTransactionFile, tx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.restoreSuspendedNetworkFiles(); err == nil {
+		t.Fatal("expected an incomplete restore")
+	}
+	if !a.pathExists(networkChangingSentinel) {
+		t.Fatal("the in-progress marker was cleared by an incomplete restore")
+	}
+	if !a.pathExists(networkRestoreTodoFile) {
+		t.Fatal("the pending-work record was not written for an incomplete restore")
+	}
+	if !a.pathExists(networkTransactionFile) {
+		t.Fatal("the transaction was removed by an incomplete restore")
+	}
+}
