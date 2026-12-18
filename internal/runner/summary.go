@@ -3,6 +3,8 @@ package runner
 import (
 	"fmt"
 	"strings"
+
+	"envinit/internal/stateeval"
 )
 
 func hasAny(values ...string) bool {
@@ -25,7 +27,7 @@ func nonEmpty(values []string) []string {
 }
 
 func (a *App) configureManagementNetwork() bool {
-	return a.Bundle.ConfigureManagementNetwork() && strings.TrimSpace(a.Machine.MgmtIP) != ""
+	return stateeval.ConfigureManagementNetwork(a.Bundle, a.Machine)
 }
 
 func (a *App) hasPersistentNICNamingTargets() bool {

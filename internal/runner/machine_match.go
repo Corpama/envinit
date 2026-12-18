@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 func matchMachine(records []spec.MachineRecord, host string, root string, localMACs []string) (spec.MachineRecord, error) {
@@ -69,22 +70,7 @@ func matchMachine(records []spec.MachineRecord, host string, root string, localM
 }
 
 func matchesRecord(record spec.MachineRecord, host string) bool {
-	host = strings.TrimSpace(host)
-	if strings.EqualFold(strings.TrimSpace(record.HostID), host) {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(record.Hostname), host) {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(record.MgmtIP), host) {
-		return true
-	}
-	for _, mac := range recordMACs(record) {
-		if strings.EqualFold(mac, host) {
-			return true
-		}
-	}
-	return false
+	return stateeval.MatchesRecord(record, host)
 }
 
 func localIPv4s() []string {
@@ -111,16 +97,5 @@ func localIPv4s() []string {
 }
 
 func recordMACs(record spec.MachineRecord) []string {
-	out := make([]string, 0, 6)
-	for _, raw := range []string{record.MgmtMAC1, record.MgmtMAC2} {
-		if mac, err := spec.NormalizeMAC(raw); err == nil && mac != "" {
-			out = append(out, mac)
-		}
-	}
-	for _, item := range record.RDMA {
-		if mac, err := spec.NormalizeMAC(item.MAC); err == nil && mac != "" {
-			out = append(out, mac)
-		}
-	}
-	return out
+	return stateeval.RecordMACs(record)
 }

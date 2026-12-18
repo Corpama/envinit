@@ -1,8 +1,6 @@
 package runner
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +10,7 @@ import (
 	"strings"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 func (a *App) beginNetworkAction(kind, target string) (int, error) {
@@ -125,8 +124,7 @@ func (a *App) runNetworkActivationEnv(kind, target string, env map[string]string
 }
 
 func contentDigest(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return stateeval.ContentDigest(data)
 }
 
 func (a *App) saveNetworkTransaction() error {
@@ -148,10 +146,16 @@ func (a *App) writeNetworkState(path string, value any) error {
 	return atomicWriteFile(target, append(data, '\n'), 0o600)
 }
 
+// networkTransactionFingerprint is the configuration fingerprint a network
+// transaction is keyed by: the apply fingerprint with
+// defaults.apply_network_immediately treated as unset, so a transaction started
+// by a deferred run can be resumed by an immediate one and the other way round.
+func (a *App) networkTransactionFingerprint() (string, error) {
+	return stateeval.NetworkTransactionFingerprint(a.Bundle, a.fingerprintSource())
+}
+
 func (a *App) beginNetworkTransaction() error {
-	copyApp := *a
-	copyApp.Bundle.Defaults.ApplyNetworkImmediately = nil
-	fingerprint, err := copyApp.applyConfigurationFingerprint()
+	fingerprint, err := a.networkTransactionFingerprint()
 	if err != nil {
 		return err
 	}
