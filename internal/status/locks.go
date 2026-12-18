@@ -3,7 +3,6 @@ package status
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -11,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"envinit/internal/stateeval"
 	"golang.org/x/sys/unix"
 )
 
@@ -154,20 +154,6 @@ func procLocksHeld(path string) (held bool, pid int, available bool, err error) 
 	return held, pid, true, nil
 }
 
-// processAlive replicates internal/runner/temp_journal.go:122-132. It only
-// sends signal 0, which never delivers anything.
-func processAlive(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	err = process.Signal(syscall.Signal(0))
-	if err == nil {
-		return true
-	}
-	return errors.Is(err, syscall.EPERM)
-}
-
 func (e *env) readLockHolder(systemPath string) (*lockHolder, string) {
 	data, err := os.ReadFile(e.path(systemPath))
 	if err != nil {
@@ -225,7 +211,7 @@ func (e *env) observeLock(systemPath string) lockState {
 			state.Detail = "/proc/locks is unavailable and the lock file carries no holder record; occupancy not determined (heuristic)"
 			return state
 		}
-		if processAlive(holder.PID) {
+		if stateeval.ProcessAlive(processSignalProbe{}, holder.PID) {
 			state.Held = BlockingYes
 			state.Detail = fmt.Sprintf("heuristic: holder pid=%d is alive (no /proc/locks); this is not authoritative", holder.PID)
 		} else {

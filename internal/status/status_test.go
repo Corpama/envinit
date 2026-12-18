@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -481,7 +482,7 @@ func TestCorruptOperationRecordIsReportedWithApplyMessage(t *testing.T) {
 		t.Fatalf("blockers = %d, want 1: %+v", len(item.Blockers), item.Blockers)
 	}
 	blocker := item.Blockers[0]
-	if blocker.Source != "internal/runner/operation_state.go:94-96" {
+	if blocker.Source != "internal/runner/operation_state.go:75-77" {
 		t.Fatalf("source = %q", blocker.Source)
 	}
 	want := "operation op-1 state identity mismatch in " + filepath.Join(root, "var/lib/envinit/operations/not-a-hash.json")
@@ -509,7 +510,7 @@ func TestUnparseableOperationRecordUsesApplyFormat(t *testing.T) {
 		t.Fatalf("blocking = %q, want yes", item.Blocking)
 	}
 	blocker := item.Blockers[0]
-	if blocker.Source != "internal/runner/operation_state.go:91-93" {
+	if blocker.Source != "internal/runner/operation_state.go:72-74" {
 		t.Fatalf("source = %q", blocker.Source)
 	}
 	if !strings.HasPrefix(blocker.Message, "operation deadbeef has unreadable state: ") {
@@ -521,8 +522,8 @@ func TestUnparseableOperationRecordUsesApplyFormat(t *testing.T) {
 
 // apply resolves the boot-config generator before it opens the kernel-boot
 // record, so on a host without grub tooling the record must never be reported
-// as a blocker. The expectation is derived from the same replica apply uses, so
-// the test is honest on both a grub-less and a grub-equipped machine.
+// as a blocker. The expectation is derived from the shared judgement apply uses,
+// so the test is honest on both a grub-less and a grub-equipped machine.
 func TestKernelBootRecordFollowsApplyOrdering(t *testing.T) {
 	root := t.TempDir()
 	// A cmdline that already satisfies apply, so changed == false and the
@@ -562,7 +563,7 @@ func TestKernelBootRecordFollowsApplyOrdering(t *testing.T) {
 	if len(item.Blockers) != 1 {
 		t.Fatalf("blockers = %d, want 1: %+v", len(item.Blockers), item.Blockers)
 	}
-	if item.Blockers[0].Source != "internal/runner/stage_kernel.go:56-58" {
+	if item.Blockers[0].Source != "internal/stateeval/kernel_boot.go:66-69" {
 		t.Fatalf("source = %q", item.Blockers[0].Source)
 	}
 	if !strings.HasPrefix(item.Blockers[0].Message, "needs attention: invalid kernel boot configuration state: ") {
@@ -951,5 +952,127 @@ func TestRewiredPureJudgementsBehaveLikeTheSharedOnes(t *testing.T) {
 	}
 	if got := readOptionalTrim(filepath.Join(dir, "absent")); got != "" {
 		t.Fatalf("readOptionalTrim(absent) = %q, want empty", got)
+	}
+}
+
+// ------------------------------------------------- converged judgements -----
+
+// The per-status counts come from the shared outcome judgement, so the legacy
+// statuses apply still writes have to land in the buckets apply uses.
+func TestOperationCountsFollowTheSharedOutcome(t *testing.T) {
+	root := t.TempDir()
+	for id, status := range map[string]string{
+		"op-success":    "success",
+		"op-verified":   "verified",
+		"op-unverified": "unverified",
+		"op-failed":     "failed",
+		"op-unknown":    "unknown",
+		"op-running":    "running",
+		"op-bogus":      "bogus",
+	} {
+		writeState(t, root, operationsDir+"/"+contentDigest([]byte(id))+".json",
+			`{"version":1,"id":"`+id+`","status":"`+status+`"}`)
+	}
+
+	report := collectAt(t, root, Options{})
+	item := itemByName(t, report, "operations")
+	for key, want := range map[string]int{
+		"files":       7,
+		"success":     3,
+		"failed":      2,
+		"interrupted": 1,
+		"unknown":     1,
+		"corrupt":     0,
+	} {
+		if got := item.Summary[key]; got != want {
+			t.Fatalf("summary[%q] = %v, want %d", key, got, want)
+		}
+	}
+}
+
+// The binding notes are produced by the shared review and plan judgements, so a
+// duplicated physical NIC and a target outside the plan must both be reported.
+func TestBindingsNotesFollowTheSharedJudgements(t *testing.T) {
+	root := t.TempDir()
+	writeState(t, root, nicBindingsFile, `{"version":1,"configuration_sha256":"abc","bindings":[`+
+		`{"kind":"mgmt","name":"eth0","mac":"aa:bb:cc:dd:ee:ff"},`+
+		`{"kind":"mgmt","name":"eth1","mac":"AA:BB:CC:DD:EE:FF"}]}`)
+
+	duplicate := &env{
+		root:        root,
+		offlineRoot: true,
+		haveBundle:  true,
+		haveMachine: true,
+		machine:     spec.MachineConfig{MgmtIfaces: []string{"eth0", "eth1"}},
+	}
+	notes := strings.Join(duplicate.itemBindings().Notes, "\n")
+	if !strings.Contains(notes, "uses the same physical NIC") {
+		t.Fatalf("a duplicated MAC must be reported by the shared review judgement: %q", notes)
+	}
+
+	offPlan := &env{
+		root:        root,
+		offlineRoot: true,
+		haveBundle:  true,
+		haveMachine: true,
+		machine:     spec.MachineConfig{MgmtIfaces: []string{"eth9"}},
+	}
+	item := offPlan.itemBindings()
+	notes = strings.Join(item.Notes, "\n")
+	if !strings.Contains(notes, "saved target mgmt/eth0 is not part of the current plan") {
+		t.Fatalf("a target outside the plan must be reported by the shared plan judgement: %q", notes)
+	}
+	if item.Summary["plan_match"] == "yes" {
+		t.Fatalf("plan_match = %v, want anything but yes", item.Summary["plan_match"])
+	}
+}
+
+// A planned owned path that cannot be read is undecidable rather than empty, so
+// the item stays unknown and carries the read error the shared reader returns.
+func TestNetworkOwnershipPlannedPathReadFailureStaysUnknown(t *testing.T) {
+	root := t.TempDir()
+	writeState(t, root, networkManifestPath, `{"version":1,"files":{},"roles":{}}`)
+
+	b := spec.Bundle{}
+	b.Platform.NetworkBackend = "netplan"
+	e := &env{
+		root:        root,
+		offlineRoot: true,
+		haveBundle:  true,
+		haveMachine: true,
+		bundle:      b,
+		machine:     spec.MachineConfig{RDMA: []spec.RDMAConfig{{Name: "eth1"}}},
+	}
+
+	item := e.itemNetworkOwnership()
+	if item.Blocking != BlockingUnknown {
+		t.Fatalf("blocking = %q, want unknown", item.Blocking)
+	}
+	notes := strings.Join(item.Notes, "\n")
+	if !strings.Contains(notes, "the planned file set could not be computed: ") {
+		t.Fatalf("the planned read failure must be reported: %q", notes)
+	}
+	if strings.Contains(notes, "cannot read planned target") {
+		t.Fatalf("the shared reader returns the raw read error, not the old formatted wording: %q", notes)
+	}
+}
+
+// The journal counts classify a pid through the shared process judgement.
+func TestTmpJournalCountsUseTheSharedProcessJudgement(t *testing.T) {
+	root := t.TempDir()
+	writeState(t, root, tempJournalFile,
+		strconv.Itoa(os.Getpid())+"\t/tmp/envinit-test-artifact\nnot-a-pid\t/tmp/other\n")
+
+	report := collectAt(t, root, Options{})
+	item := itemByName(t, report, "tmp-journal")
+	for key, want := range map[string]int{
+		"entries":     2,
+		"owner_alive": 1,
+		"owner_gone":  0,
+		"malformed":   1,
+	} {
+		if got := item.Summary[key]; got != want {
+			t.Fatalf("summary[%q] = %v, want %d", key, got, want)
+		}
 	}
 }

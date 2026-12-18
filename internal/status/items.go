@@ -121,7 +121,7 @@ func (e *env) lockItem(name, systemPath string) Item {
 	}
 	switch state.Held {
 	case BlockingYes:
-		b.blocker(name+"-held", "internal/runner/execution_lock.go:34-38",
+		b.blocker(name+"-held", "internal/runner/execution_lock.go:27-31",
 			fmt.Sprintf("another envinit operation holds %s%s", e.path(systemPath), state.HolderText))
 	case BlockingUnknown:
 		b.unknown(state.Detail)
@@ -169,7 +169,7 @@ func (e *env) itemProgress() Item {
 	}
 	var saved applyProgress
 	if err := json.Unmarshal(r.data, &saved); err != nil {
-		b.blocker("progress-parse", "internal/runner/apply_progress.go:124-126",
+		b.blocker("progress-parse", "internal/runner/apply_progress.go:107-109",
 			fmt.Sprintf("parse apply progress %s: %v; use --restart to discard it", e.path(applyProgressFile), err))
 		b.item.Fingerprint.Match = MatchUnknown
 		b.item.Fingerprint.Note = "record is unparseable"
@@ -197,10 +197,10 @@ func (e *env) itemProgress() Item {
 		b.item.Fingerprint.Match = MatchMatch
 	} else {
 		b.item.Fingerprint.Match = MatchMismatch
-		b.note("apply does not fail on a fingerprint mismatch: it silently discards the saved progress and starts from software (internal/runner/apply_progress.go:127-130). This is not a blocker; --restart is what discards it on purpose.")
+		b.note("apply does not fail on a fingerprint mismatch: it silently discards the saved progress and starts from software (internal/runner/apply_progress.go:110-113). This is not a blocker; --restart is what discards it on purpose.")
 	}
 	if saved.Version != 1 {
-		b.note(fmt.Sprintf("saved version %d differs from the current version 1; apply ignores the record (internal/runner/apply_progress.go:127-130)", saved.Version))
+		b.note(fmt.Sprintf("saved version %d differs from the current version 1; apply ignores the record (internal/runner/apply_progress.go:110-113)", saved.Version))
 	}
 	if e.haveMachine {
 		hostID := strings.TrimSpace(e.machine.HostID)
@@ -208,29 +208,16 @@ func (e *env) itemProgress() Item {
 			hostID = strings.TrimSpace(e.machine.Hostname)
 		}
 		if saved.HostID != hostID {
-			b.note("saved host_id differs from the resolved target; apply ignores the record (internal/runner/apply_progress.go:127-130)")
+			b.note("saved host_id differs from the resolved target; apply ignores the record (internal/runner/apply_progress.go:110-113)")
 		}
 	}
 	if len(saved.ResolvedNICs) > 0 {
-		b.note("resolved_nics is NOT compared: the comparison needs fingerprintNICs() -> discoverNetDevices(), which status never runs (internal/runner/apply_progress.go:131-142, :275-296)")
+		b.note("resolved_nics is NOT compared: the comparison needs fingerprintNICs() -> discoverNetDevices(), which status never runs (internal/runner/apply_progress.go:114-125, :249-270)")
 	}
 	return b.done()
 }
 
 // ------------------------------------------------------------- operations ---
-
-func operationOutcome(status string) string {
-	switch strings.TrimSpace(status) {
-	case "success", "verified", "unverified":
-		return "success"
-	case "failed", "unknown":
-		return "failed"
-	case "running":
-		return "interrupted"
-	default:
-		return "unknown"
-	}
-}
 
 func (e *env) itemOperations() Item {
 	b := newItem("operations", operationsDir, "dir")
@@ -275,7 +262,7 @@ func (e *env) itemOperations() Item {
 		if readErr != nil {
 			corrupt = append(corrupt, full)
 			// apply returns the raw read error here; it has no wrapper.
-			b.blocker("operation-unreadable", "internal/runner/operation_state.go:88-90", readErr.Error())
+			b.blocker("operation-unreadable", "internal/runner/operation_state.go:69-71", readErr.Error())
 			continue
 		}
 		var state operationState
@@ -283,7 +270,7 @@ func (e *env) itemOperations() Item {
 			corrupt = append(corrupt, full)
 			// apply prints the operation id it was asked to run; status can only
 			// name the file, so the stem is used and the difference is noted.
-			b.blocker("operation-parse", "internal/runner/operation_state.go:91-93",
+			b.blocker("operation-parse", "internal/runner/operation_state.go:72-74",
 				fmt.Sprintf("operation %s has unreadable state: %v", strings.TrimSuffix(name, ".json"), unmarshalErr))
 			continue
 		}
@@ -291,11 +278,11 @@ func (e *env) itemOperations() Item {
 		sum := sha256.Sum256([]byte(state.ID))
 		if state.Version != 1 || hex.EncodeToString(sum[:]) != stem {
 			corrupt = append(corrupt, full)
-			b.blocker("operation-identity", "internal/runner/operation_state.go:94-96",
+			b.blocker("operation-identity", "internal/runner/operation_state.go:75-77",
 				fmt.Sprintf("operation %s state identity mismatch in %s", state.ID, full))
 			continue
 		}
-		counts[operationOutcome(state.Status)]++
+		counts[stateeval.OperationOutcome(state.Status)]++
 	}
 	b.item.Readable = true
 	b.item.Summary["files"] = len(names)
@@ -307,12 +294,12 @@ func (e *env) itemOperations() Item {
 
 	if len(corrupt) > 0 {
 		b.item.Remedy = resetStateRemedy("operations",
-			"a corrupt or identity-mismatched record has no apply flag; apply itself only suggests deleting the file (internal/runner/operation_state.go:202). "+
+			"a corrupt or identity-mismatched record has no apply flag; apply itself only suggests deleting the file (internal/runner/operation_state.go:183). "+
 				"reset-state operations clears the whole directory, so inspect it first with --dry-run.")
-		b.note("apply hard-fails when it reaches an unreadable or identity-mismatched record (internal/runner/operation_state.go:88-96)")
+		b.note("apply hard-fails when it reaches an unreadable or identity-mismatched record (internal/runner/operation_state.go:69-77)")
 		b.note("apply compares the recorded id with the id it was asked to run; status can only verify sha256(record.id) == file name, which catches a rename but not a wrong-but-consistent id")
 	} else if counts["success"] > 0 {
-		b.note("a success record whose stored input still matches makes apply skip that operation; --rerun-recorded reruns it (internal/runner/operation_state.go:180-206)")
+		b.note("a success record whose stored input still matches makes apply skip that operation; --rerun-recorded reruns it (internal/runner/operation_state.go:161-187)")
 	}
 	return b.done()
 }
@@ -351,11 +338,11 @@ func (e *env) itemNetworkTransaction() Item {
 		if manifest, mr := e.readManifest(); manifest != nil {
 			b.item.Summary["manifest_version"] = manifest.Version
 			if manifest.Version != 1 && manifest.Version != 2 {
-				b.blocker("network-manifest-version", "internal/runner/network_transaction.go:214-216",
+				b.blocker("network-manifest-version", "internal/stateeval/owned_topology.go:156-158",
 					fmt.Sprintf("unsupported network manifest version %d", manifest.Version))
 			}
 		} else if mr.present && mr.readError != "" {
-			b.blocker("network-manifest-parse", "internal/runner/network_transaction.go:210-212", mr.readError)
+			b.blocker("network-manifest-parse", "internal/stateeval/owned_topology.go:153-155", mr.readError)
 		}
 		b.item.Fingerprint.Note = "no record"
 		return b.done()
@@ -365,7 +352,7 @@ func (e *env) itemNetworkTransaction() Item {
 		return b.done()
 	}
 	if tx == nil {
-		b.blocker("network-transaction-parse", "internal/runner/network_transaction.go:199-201",
+		b.blocker("network-transaction-parse", "internal/stateeval/owned_topology.go:133-135",
 			fmt.Sprintf("read network transaction: %v", r.readError))
 		b.item.Fingerprint.Match = MatchUnknown
 		b.item.Fingerprint.Note = "record is unparseable"
@@ -394,7 +381,7 @@ func (e *env) itemNetworkTransaction() Item {
 		// apply tests version and fingerprint in one condition, so both produce
 		// the same message.
 		if tx.Version != 1 || tx.Fingerprint != e.fpNetworkTx {
-			b.blocker("network-transaction-fingerprint", "internal/runner/network_transaction.go:202-204",
+			b.blocker("network-transaction-fingerprint", "internal/stateeval/owned_topology.go:136-138",
 				fmt.Sprintf("unfinished network transaction has a different configuration; resume its original inventory/bundle before changing targets (%s)", networkTxFile))
 			b.item.Remedy = resetStateRemedy("network-transaction",
 				"reset-state network-transaction 默认先把 tx.RestoreFiles 写回磁盘（--no-restore 关闭），写回失败时保留 network-transaction.json 并返回 4。")
@@ -404,23 +391,23 @@ func (e *env) itemNetworkTransaction() Item {
 	switch tx.Phase {
 	case "prepared", "retired", "files-written", "awaiting-runtime":
 	default:
-		b.blocker("network-transaction-phase", "internal/runner/network_transaction.go:231-235",
+		b.blocker("network-transaction-phase", "internal/runner/network_transaction.go:211-215",
 			fmt.Sprintf("unknown network transaction phase %q", tx.Phase))
 	}
 	if tx.Phase == "awaiting-runtime" && e.haveBundle && e.bundle.ApplyNetworkImmediately() {
-		b.note("phase awaiting-runtime falls back to prepared because apply_network_immediately is set; this is not a blocker (internal/runner/network_transaction.go:239-241)")
+		b.note("phase awaiting-runtime falls back to prepared because apply_network_immediately is set; this is not a blocker (internal/runner/network_transaction.go:219-221)")
 	}
 
 	// Ownership-path whitelist and external-edit gates.
 	for path := range tx.Old.Files {
 		if !ownedNetworkPath(path) && path != managementUdevFile && path != rdmaUdevFile {
-			b.blocker("network-ownership-path", "internal/runner/network_transaction.go:244-246",
+			b.blocker("network-ownership-path", "internal/runner/network_transaction.go:223-226",
 				fmt.Sprintf("invalid network ownership path %s", path))
 		}
 	}
 	for path := range tx.Writes {
 		if !ownedNetworkPath(path) && path != managementUdevFile && path != rdmaUdevFile {
-			b.blocker("network-pending-path", "internal/runner/network_transaction.go:263-265",
+			b.blocker("network-pending-path", "internal/runner/network_transaction.go:242-245",
 				fmt.Sprintf("invalid pending network path %s", path))
 		}
 	}
@@ -439,7 +426,7 @@ func (e *env) itemNetworkTransaction() Item {
 			actual := contentDigest(data)
 			if actual != digest && actual != tx.Writes[path] && actual != tx.PlannedFiles[path] && actual != tx.Adopted[path] {
 				if enforce {
-					b.blocker("network-old-file-edits", "internal/runner/network_transaction.go:243-261",
+					b.blocker("network-old-file-edits", "internal/runner/network_transaction.go:223-241",
 						fmt.Sprintf("network file %s has external edits; review before changing network", path))
 				} else {
 					b.note(fmt.Sprintf("warning (network_ownership=warn): network file %s has external edits; the current content is backed up before envinit replaces it", path))
@@ -455,7 +442,7 @@ func (e *env) itemNetworkTransaction() Item {
 			actual := contentDigest(data)
 			if actual != digest && actual != tx.Old.Files[path] && actual != tx.PlannedFiles[path] && actual != tx.Adopted[path] {
 				if enforce {
-					b.blocker("network-pending-file-edits", "internal/runner/network_transaction.go:262-280",
+					b.blocker("network-pending-file-edits", "internal/runner/network_transaction.go:242-260",
 						fmt.Sprintf("pending network file %s has external edits", path))
 				} else {
 					b.note(fmt.Sprintf("warning (network_ownership=warn): pending network file %s has external edits", path))
@@ -463,7 +450,7 @@ func (e *env) itemNetworkTransaction() Item {
 			}
 		}
 	}
-	b.note("the \"network target %s exists without ownership\" gate (internal/runner/network_transaction.go:297-304 and :436-441) needs the rendered planned file content, which status does not compute; it is therefore not decided here")
+	b.note("the \"network target %s exists without ownership\" gate (internal/runner/network_transaction.go:275-288 and :409-424) needs the rendered planned file content, which status does not compute; it is therefore not decided here")
 	return b.done()
 }
 
@@ -499,12 +486,12 @@ func (e *env) itemNetworkOwnership() Item {
 		return b.done()
 	}
 	if manifest == nil {
-		b.blocker("network-ownership-parse", "internal/runner/network_ownership.go:43-45", r.readError)
+		b.blocker("network-ownership-parse", "internal/runner/network_ownership.go:27-29", r.readError)
 		return b.done()
 	}
 	// reconcileNetworkFiles() starts from a.networkTransaction.Old whenever a
 	// transaction exists, and only falls back to network-files.json otherwise
-	// (internal/runner/network_ownership.go:40-54).
+	// (internal/runner/network_ownership.go:24-38).
 	owned := *manifest
 	ownedSource := networkManifestPath
 	tx, txRead := e.readNetworkTransaction()
@@ -521,7 +508,7 @@ func (e *env) itemNetworkOwnership() Item {
 	b.item.Summary["topology_backend"] = owned.Topology.Backend
 
 	if owned.Version != 1 && owned.Version != 2 {
-		b.blocker("network-ownership-version", "internal/runner/network_ownership.go:46-48",
+		b.blocker("network-ownership-version", "internal/runner/network_ownership.go:30-32",
 			fmt.Sprintf("unsupported network ownership manifest version %d", owned.Version))
 		return b.done()
 	}
@@ -530,9 +517,15 @@ func (e *env) itemNetworkOwnership() Item {
 		return b.done()
 	}
 
-	next, missing := e.plannedOwnedPaths()
-	if missing != "" {
-		b.unknown("the planned file set could not be computed: " + missing)
+	// The planned owned file set and the read of every planned path are the
+	// shared judgements: internal/stateeval builds the ordered set and reads it
+	// through the status-side PlannedPathReader.
+	next, readErr := stateeval.ReadPlannedOwnedPaths(plannedPathReader{env: e}, e.plannedOwnedPaths())
+	if readErr != nil {
+		// reconcileNetworkFiles returns the raw read error and abandons the
+		// reconciliation, so the planned set is genuinely undecidable rather
+		// than merely empty. status reports that as unknown instead of aborting.
+		b.unknown("the planned file set could not be computed: " + readErr.Error())
 		return b.done()
 	}
 	enforce := e.bundle.Defaults.EffectiveNetworkOwnership() == "enforce"
@@ -542,11 +535,11 @@ func (e *env) itemNetworkOwnership() Item {
 		if p == managementUdevFile || p == rdmaUdevFile {
 			continue
 		}
-		if next[p] {
+		if _, planned := next[p]; planned {
 			continue
 		}
 		if !ownedNetworkPath(p) {
-			b.blocker("network-owned-path", "internal/runner/network_ownership.go:105-107",
+			b.blocker("network-owned-path", "internal/runner/network_ownership.go:77-79",
 				fmt.Sprintf("invalid owned network path %s", p))
 			continue
 		}
@@ -555,7 +548,7 @@ func (e *env) itemNetworkOwnership() Item {
 			continue
 		}
 		if role != "mgmt" && role != "rdma" {
-			b.blocker("network-owned-role", "internal/runner/network_ownership.go:118-120",
+			b.blocker("network-owned-role", "internal/runner/network_ownership.go:90-92",
 				fmt.Sprintf("missing ownership role for %s", p))
 			continue
 		}
@@ -565,87 +558,66 @@ func (e *env) itemNetworkOwnership() Item {
 		}
 		if contentDigest(data) != digest && (tx == nil || contentDigest(data) != tx.Writes[p]) {
 			if enforce {
-				b.blocker("network-stale-edits", "internal/runner/network_ownership.go:129-134",
+				b.blocker("network-stale-edits", "internal/runner/network_ownership.go:101-106",
 					fmt.Sprintf("stale network file %s has external edits; review before network reload", p))
 			} else {
 				b.note(fmt.Sprintf("warning (network_ownership=warn): stale network file %s has external edits; the current content is backed up before envinit retires it", p))
 			}
 		}
 	}
-	b.note("reconcileNetworkFiles() also moves files to backup and rewrites the manifest; status reuses only its read-and-compare part and never calls it (internal/runner/network_ownership.go:36-178)")
+	b.note("reconcileNetworkFiles() also moves files to backup and rewrites the manifest; status reuses only its read-and-compare part and never calls it (internal/runner/network_ownership.go:20-150)")
 	return b.done()
 }
 
-// plannedOwnedPaths replicates the file set reconcileNetworkFiles will own.
+// plannedOwnedPaths resolves the backend decisions and the backup target lists
+// this observation needs and hands them to internal/stateeval, which owns the
+// judgement of which network files a run claims ownership of. The resolution
+// order matches runner's: the NetworkManager query only runs when the ifcfg
+// branch is taken, and the route scripts are only resolved when the RDMA mode
+// asks for IP and route configuration.
+//
 // It only reads; it never renders or writes.
-func (e *env) plannedOwnedPaths() (map[string]bool, string) {
-	paths := []string{}
-	if e.usesIfcfgNetwork() {
-		paths = append(paths, e.ifcfgBackupTargets()...)
-		if e.usesNetworkManager() && e.bundle.RDMAConfigureIPRoute() {
-			paths = append(paths, nmDispatcherFile)
-		}
-	} else {
-		paths = append(paths, e.netplanBackupTargets()...)
+func (e *env) plannedOwnedPaths() []string {
+	usesIfcfg := stateeval.UsesIfcfgNetwork(backendSystemQuery{}, e.bundle.Platform.NetworkBackend)
+	in := stateeval.PlannedOwnedPathsInput{
+		UsesIfcfgNetwork:     usesIfcfg,
+		RDMAConfigureIPRoute: e.bundle.RDMAConfigureIPRoute(),
+		IfcfgTargets:         e.ifcfgBackupTargets(),
+		NetplanTargets:       e.netplanBackupTargets(),
+	}
+	if usesIfcfg {
+		in.UsesNetworkManager = stateeval.UsesNetworkManager(backendSystemQuery{}, e.bundle.Platform.NetworkBackend)
 	}
 	if e.bundle.RDMAConfigureIPRoute() {
 		for _, item := range e.machine.RDMA {
-			paths = append(paths, e.routeScriptPath(item.Name))
+			in.RouteScriptPaths = append(in.RouteScriptPaths, stateeval.RouteScriptPathFor(item.Name, usesIfcfg))
 		}
 	}
-	out := map[string]bool{}
-	for _, p := range paths {
-		if _, err := os.ReadFile(e.path(p)); err != nil {
-			// reconcileNetworkFiles returns the raw error here, so the planned
-			// set is genuinely undecidable rather than merely empty.
-			return nil, fmt.Sprintf("cannot read planned target %s: %v", p, err)
-		}
-		out[p] = true
+	return stateeval.PlannedOwnedPaths(in)
+}
+
+// networkBackupInput resolves the bundle and record state both backup target
+// lists depend on and hands it to internal/stateeval in neutral form.
+func (e *env) networkBackupInput() stateeval.NetworkBackupInput {
+	rdmaInterfaces := make([]string, 0, len(e.machine.RDMA))
+	for _, item := range e.machine.RDMA {
+		rdmaInterfaces = append(rdmaInterfaces, item.Name)
 	}
-	return out, ""
+	return stateeval.NetworkBackupInput{
+		ConfigureManagementNetwork: stateeval.ConfigureManagementNetwork(e.bundle, e.machine),
+		RDMAConfigureIPRoute:       e.bundle.RDMAConfigureIPRoute(),
+		MgmtIfaces:                 e.machine.MgmtIfaces,
+		MgmtBondName:               e.machine.MgmtBondName,
+		RDMAInterfaces:             rdmaInterfaces,
+	}
 }
 
 func (e *env) netplanBackupTargets() []string {
-	targets := []string{}
-	if e.configureManagementNetwork() {
-		targets = append(targets, filepath.Join(netplanDir, "00-kunlun-bond.yaml"))
-	}
-	if !e.bundle.RDMAConfigureIPRoute() {
-		return targets
-	}
-	for _, item := range e.machine.RDMA {
-		targets = append(targets, filepath.Join(netplanDir, fmt.Sprintf("10-kunlun-%s.yaml", item.Name)))
-	}
-	return targets
+	return stateeval.NetplanBackupTargets(e.networkBackupInput())
 }
 
 func (e *env) ifcfgBackupTargets() []string {
-	targets := []string{}
-	if e.configureManagementNetwork() {
-		if len(e.machine.MgmtIfaces) == 1 {
-			targets = append(targets, ifcfgPath(e.machine.MgmtIfaces[0]))
-		} else {
-			targets = append(targets, ifcfgPath(e.machine.MgmtBondName))
-			for _, iface := range e.machine.MgmtIfaces {
-				targets = append(targets, ifcfgPath(iface))
-			}
-		}
-	}
-	if !e.bundle.RDMAConfigureIPRoute() {
-		return targets
-	}
-	for _, item := range e.machine.RDMA {
-		targets = append(targets, ifcfgPath(item.Name), ifcfgRoutePath(item.Name), ifcfgRulePath(item.Name))
-	}
-	return targets
-}
-
-func ifcfgRoutePath(iface string) string {
-	return filepath.Join(networkScriptsDir, "route-"+iface)
-}
-
-func ifcfgRulePath(iface string) string {
-	return filepath.Join(networkScriptsDir, "rule-"+iface)
+	return stateeval.IfcfgBackupTargets(e.networkBackupInput())
 }
 
 // ------------------------------------------------------ network deferred ---
@@ -658,7 +630,7 @@ func (e *env) itemNetworkDeferred() Item {
 		Match:     MatchNA,
 	}
 	b.item.Remedy = resetStateRemedy("network-deferred",
-		"WARNING: 删除后下一次 apply 会失去对这些文件的归属，envinit 自己写的文件会被误判为外部内容（internal/runner/network_restore.go:142-174）。")
+		"WARNING: 删除后下一次 apply 会失去对这些文件的归属，envinit 自己写的文件会被误判为外部内容（internal/runner/network_restore.go:126-158）。")
 
 	r := e.readFile(networkDeferred)
 	b.item.Exists = r.present
@@ -672,7 +644,7 @@ func (e *env) itemNetworkDeferred() Item {
 	}
 	var record deferredNetworkRecord
 	if err := json.Unmarshal(r.data, &record); err != nil {
-		b.note(fmt.Sprintf("apply only logs this: ignore unreadable deferred network record %s: %v (internal/runner/network_restore.go:147-151)", networkDeferred, err))
+		b.note(fmt.Sprintf("apply only logs this: ignore unreadable deferred network record %s: %v (internal/runner/network_restore.go:132-135)", networkDeferred, err))
 		return b.done()
 	}
 	b.item.Summary["version"] = record.Version
@@ -680,7 +652,7 @@ func (e *env) itemNetworkDeferred() Item {
 	b.item.Summary["files"] = len(record.Files)
 	b.item.Summary["roles"] = len(record.Roles)
 	if record.Version != 1 {
-		b.note("version is not 1; apply ignores the record without failing (internal/runner/network_restore.go:152-154)")
+		b.note("version is not 1; apply ignores the record without failing (internal/runner/network_restore.go:136-138)")
 	}
 	b.item.Fingerprint.Recorded = record.Fingerprint
 	if !e.haveBundle {
@@ -730,7 +702,7 @@ func (e *env) itemNetworkRestoreTodo() Item {
 		return b.done()
 	}
 	if todo == nil {
-		// apply only tests pathExists() on this record (network_restore.go:103-104);
+		// apply only tests pathExists() on this record (network_restore.go:87-88);
 		// it never parses it, so an unparseable record is not a gate of its own.
 		b.unknown("the record exists but cannot be parsed here (" + r.readError + "); apply only checks that the path exists, then re-runs restoreSuspendedNetworkFiles()")
 		return b.done()
@@ -746,7 +718,7 @@ func (e *env) itemNetworkRestoreTodo() Item {
 		b.item.Summary["previous_apply_message"] = fmt.Sprintf(
 			"restore incomplete; these items need manual inspection: %s (recorded in %s)",
 			strings.Join(todo.Pending, "; "), networkRestoreTodoPath)
-		b.unknown("a previous automatic restore already failed on these paths; the next apply re-runs restoreSuspendedNetworkFiles() (internal/runner/network_restore.go:109-111) and only fails again if they are still unwritable")
+		b.unknown("a previous automatic restore already failed on these paths; the next apply re-runs restoreSuspendedNetworkFiles() (internal/runner/network_restore.go:93-95) and only fails again if they are still unwritable")
 		b.item.Remedy = resetStateRemedy("network-transaction",
 			"自动恢复已经失败过一次；reset-state network-transaction 会重试写回 tx.RestoreFiles，失败时保留记录并返回 4。先修好 pending 里列出的路径再执行。")
 	} else {
@@ -804,7 +776,7 @@ func (e *env) itemProbe() Item {
 	}
 	var state probeRecovery
 	if err := json.Unmarshal(r.data, &state); err != nil {
-		b.blocker("probe-parse", "internal/runner/probe_recovery_linux.go:35-37",
+		b.blocker("probe-parse", "internal/runner/probe_recovery_linux.go:28-30",
 			fmt.Sprintf("manual intervention required: invalid RDMA probe recovery state %s: %v", e.path(probeRecoveryFile), err))
 		return b.done()
 	}
@@ -814,7 +786,7 @@ func (e *env) itemProbe() Item {
 	b.item.Summary["restore_down"] = state.RestoreDown
 
 	if state.Version != 1 || state.Interface == "" || state.MAC == "" {
-		b.blocker("probe-identity", "internal/runner/probe_recovery_linux.go:38-40",
+		b.blocker("probe-identity", "internal/runner/probe_recovery_linux.go:31-33",
 			fmt.Sprintf("manual intervention required: invalid RDMA probe recovery identity in %s", e.path(probeRecoveryFile)))
 		return b.done()
 	}
@@ -824,17 +796,17 @@ func (e *env) itemProbe() Item {
 	}
 	iface, err := net.InterfaceByName(state.Interface)
 	if err != nil {
-		b.blocker("probe-interface-missing", "internal/runner/probe_recovery_linux.go:41-44",
+		b.blocker("probe-interface-missing", "internal/runner/probe_recovery_linux.go:34-37",
 			fmt.Sprintf("manual intervention required: cannot recover probe interface %s: %v", state.Interface, err))
 		return b.done()
 	}
 	if !strings.EqualFold(iface.HardwareAddr.String(), state.MAC) {
-		b.blocker("probe-mac-mismatch", "internal/runner/probe_recovery_linux.go:45-47",
+		b.blocker("probe-mac-mismatch", "internal/runner/probe_recovery_linux.go:38-40",
 			fmt.Sprintf("manual intervention required: probe recovery MAC mismatch for %s", state.Interface))
 		return b.done()
 	}
 	if state.RestoreDown && iface.Flags&net.FlagUp != 0 {
-		b.unknown("the interface is up and restore_down is set, so apply additionally runs `ip -j address show` and refuses on an external master or a non link-local address (internal/runner/probe_recovery_linux.go:59-68); status does not evaluate those two conditions")
+		b.unknown("the interface is up and restore_down is set, so apply additionally runs `ip -j address show` and refuses on an external master or a non link-local address (internal/runner/probe_recovery_linux.go:41-62); status does not evaluate those two conditions")
 		return b.done()
 	}
 	b.note("the read-only precheck passes; apply would bring the interface down and remove the record")
@@ -842,83 +814,6 @@ func (e *env) itemProbe() Item {
 }
 
 // --------------------------------------------------------------- bindings ---
-
-func bindingSlotLabel(bindings []interfaceBinding, target int) string {
-	if target < 0 || target >= len(bindings) {
-		return "-"
-	}
-	count := 0
-	for idx := 0; idx <= target; idx++ {
-		if bindings[idx].Kind == bindings[target].Kind {
-			count++
-		}
-	}
-	if bindings[target].Kind == "mgmt" && strings.TrimSpace(bindings[target].GroupName) != "" {
-		return fmt.Sprintf("%s/m%d", bindings[target].GroupName, count)
-	}
-	return fmt.Sprintf("%s%d", bindings[target].Kind, count)
-}
-
-// validateReviewBindings replicates internal/runner/nic_review.go:786-799.
-func validateReviewBindings(bindings []interfaceBinding) error {
-	seen := map[string]string{}
-	for idx, binding := range bindings {
-		if strings.TrimSpace(binding.MAC) == "" {
-			return fmt.Errorf("%s %s has no selected NIC", bindingSlotLabel(bindings, idx), binding.Name)
-		}
-		key := strings.ToLower(strings.TrimSpace(binding.MAC))
-		if other := seen[key]; other != "" {
-			return fmt.Errorf("%s %s uses the same physical NIC as %s", bindingSlotLabel(bindings, idx), binding.Name, other)
-		}
-		seen[key] = bindingSlotLabel(bindings, idx) + " " + binding.Name
-	}
-	return nil
-}
-
-// savedBindingsMatchPlan replicates internal/runner/binding_state.go:74-115.
-// It reads only the resolved plan, never the host.
-func (e *env) savedBindingsMatchPlan(bindings []interfaceBinding) error {
-	planMACs := map[string]string{}
-	for idx, name := range e.machine.MgmtIfaces {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if idx < len(e.machine.MgmtMACs) {
-			planMACs["mgmt/"+name] = strings.ToLower(strings.TrimSpace(e.machine.MgmtMACs[idx]))
-		} else {
-			planMACs["mgmt/"+name] = ""
-		}
-	}
-	for _, item := range e.machine.RDMA {
-		name := strings.TrimSpace(item.Name)
-		if name == "" {
-			continue
-		}
-		planMACs["rdma/"+name] = strings.ToLower(strings.TrimSpace(item.MAC))
-	}
-	seen := map[string]bool{}
-	for _, binding := range bindings {
-		key := binding.Kind + "/" + strings.TrimSpace(binding.Name)
-		plannedMAC, ok := planMACs[key]
-		if !ok {
-			return fmt.Errorf("saved target %s is not part of the current plan", key)
-		}
-		if seen[key] {
-			return fmt.Errorf("saved target %s appears twice", key)
-		}
-		seen[key] = true
-		if plannedMAC != "" && !strings.EqualFold(plannedMAC, binding.MAC) {
-			return fmt.Errorf("saved target %s is bound to %s but the plan requires %s", key, binding.MAC, plannedMAC)
-		}
-	}
-	for key := range planMACs {
-		if !seen[key] {
-			return fmt.Errorf("saved confirmation does not cover planned target %s", key)
-		}
-	}
-	return nil
-}
 
 func (e *env) itemBindings() Item {
 	b := newItem("bindings", nicBindingsFile, "file")
@@ -944,7 +839,7 @@ func (e *env) itemBindings() Item {
 	}
 	var state bindingState
 	if err := json.Unmarshal(r.data, &state); err != nil {
-		b.blocker("bindings-parse", "internal/runner/binding_state.go:29-31",
+		b.blocker("bindings-parse", "internal/runner/binding_state.go:25-27",
 			fmt.Sprintf("cannot read saved NIC bindings: %v", err))
 		b.item.Fingerprint.Match = MatchUnknown
 		b.item.Fingerprint.Note = "record is unparseable"
@@ -962,80 +857,55 @@ func (e *env) itemBindings() Item {
 			b.item.Fingerprint.Match = MatchMatch
 		} else {
 			b.item.Fingerprint.Match = MatchMismatch
-			b.note("saved NIC bindings invalidated by configuration change; apply forces a new manual review (internal/runner/binding_state.go:32-35)")
+			b.note("saved NIC bindings invalidated by configuration change; apply forces a new manual review (internal/runner/binding_state.go:28-31)")
 		}
 	}
 	if state.Version != 1 {
-		b.note(fmt.Sprintf("saved version %d is not 1; apply discards the confirmation and forces a new manual review (internal/runner/binding_state.go:32-35)", state.Version))
+		b.note(fmt.Sprintf("saved version %d is not 1; apply discards the confirmation and forces a new manual review (internal/runner/binding_state.go:28-31)", state.Version))
 	}
-	if err := validateReviewBindings(state.Bindings); err != nil {
-		b.note(fmt.Sprintf("saved NIC bindings invalidated because the physical mapping is incomplete or duplicated: %v (internal/runner/binding_state.go:36-39)", err))
+	if err := stateeval.ValidateReviewBindings(state.Bindings); err != nil {
+		b.note(fmt.Sprintf("saved NIC bindings invalidated because the physical mapping is incomplete or duplicated: %v (internal/stateeval/bindings.go:40-53)", err))
 	}
 	if e.haveMachine {
-		if err := e.savedBindingsMatchPlan(state.Bindings); err != nil {
-			b.note(fmt.Sprintf("saved NIC bindings invalidated: %v (internal/runner/binding_state.go:40-43)", err))
+		if err := stateeval.SavedBindingsMatchPlan(e.machine, state.Bindings); err != nil {
+			b.note(fmt.Sprintf("saved NIC bindings invalidated: %v (internal/stateeval/bindings.go:61-102)", err))
 		} else {
 			b.item.Summary["plan_match"] = "yes"
 		}
 	} else {
 		b.item.Summary["plan_match"] = "unknown"
 	}
-	b.unknown("\"saved MAC still present on this host\" needs NIC discovery (netDeviceByMAC -> discoverNetDevices), which status never performs (internal/runner/binding_state.go:48-60)")
+	b.unknown("\"saved MAC still present on this host\" needs NIC discovery (netDeviceByMAC -> discoverNetDevices), which status never performs (internal/runner/binding_state.go:40-56)")
 	return b.done()
 }
 
 // ------------------------------------------------------------ kernel boot ---
 
-// ensureGrubCmdline replicates internal/runner/render_config.go:587-631. It
-// only reads; the returned content is discarded.
+// ensureGrubCmdline is the package-level entry the kernel-boot item and the
+// kernel-boot gate both call. The judgement itself lives in
+// internal/stateeval.EnsureGrubCmdline; the returned content is discarded,
+// because status only ever reports whether apply would have to rewrite the
+// file.
+//
+// The signature is kept so a caller that already resolved the path below the
+// alternate root keeps working.
 func ensureGrubCmdline(path string, required []string) (bool, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false, fmt.Errorf("read grub config: %w", err)
-	}
-	lines := strings.Split(string(data), "\n")
-	changed := false
-	found := false
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "GRUB_CMDLINE_LINUX=") {
-			continue
-		}
-		found = true
-		value := strings.TrimPrefix(trimmed, "GRUB_CMDLINE_LINUX=")
-		unquoted, unquoteErr := strconv.Unquote(value)
-		if unquoteErr != nil {
-			unquoted = strings.Trim(value, `"`)
-		}
-		tokens := strings.Fields(unquoted)
-		filtered := make([]string, 0, len(tokens))
-		for _, token := range tokens {
-			if token == "quiet" {
-				changed = true
-				continue
-			}
-			filtered = append(filtered, token)
-		}
-		for _, token := range required {
-			if !containsString(filtered, token) {
-				filtered = append(filtered, token)
-				changed = true
-			}
-		}
-	}
-	if !found {
-		changed = true
-	}
-	return changed, nil
+	changed, _, err := stateeval.EnsureGrubCmdline(grubPathSource{path: path}, required)
+	return changed, err
 }
 
+// grubPathSource is the path-based stateeval.GrubConfigSource the wrapper above
+// reads through. Every read failure — a missing file included — is an error,
+// because the interface has no absent case.
+type grubPathSource struct{ path string }
+
+func (g grubPathSource) GrubConfigContent() ([]byte, error) { return os.ReadFile(g.path) }
+
+// containsString forwards to the shared judgement. It exists only because
+// gates.go calls it from a lane this wave does not own; the decision is
+// stateeval.ContainsString.
 func containsString(items []string, value string) bool {
-	for _, item := range items {
-		if item == value {
-			return true
-		}
-	}
-	return false
+	return stateeval.ContainsString(items, value)
 }
 
 func (e *env) itemKernelBoot() Item {
@@ -1056,16 +926,16 @@ func (e *env) itemKernelBoot() Item {
 
 	changed, grubErr := ensureGrubCmdline(e.path(grubConfigFile), requiredKernelCmdline)
 	if grubErr != nil {
-		b.note(fmt.Sprintf("apply's kernel stage fails before touching this record: %v (internal/runner/stage_kernel.go:27-29)", grubErr))
+		b.note(fmt.Sprintf("apply's kernel stage fails before touching this record: %v (internal/runner/stage_kernel.go:19-22)", grubErr))
 	}
 	b.item.Summary["grub_cmdline_needs_change"] = changed
 
 	// apply resolves the boot-config generator and re-reads the grub file before
-	// it ever opens this record (internal/runner/stage_kernel.go:39-49), so a
+	// it ever opens this record (internal/runner/stage_kernel.go:31-45), so a
 	// failure there hides whatever is wrong with the record itself.
 	command, args, bootErr := e.detectBootConfigCommand()
 	if bootErr != nil {
-		b.note("apply's kernel stage fails before reading this record: " + bootErr.Error() + " (internal/runner/stage_kernel.go:39-42)")
+		b.note("apply's kernel stage fails before reading this record: " + bootErr.Error() + " (internal/runner/stage_kernel.go:31-34)")
 	}
 	b.item.Summary["boot_command_detected"] = bootErr == nil
 
@@ -1097,18 +967,18 @@ func (e *env) itemKernelBoot() Item {
 	if !r.readable {
 		if !changed {
 			// apply returns the raw read error when the cmdline needs no change.
-			b.blocker("kernel-boot-unreadable", "internal/runner/stage_kernel.go:63-65", r.readError)
+			b.blocker("kernel-boot-unreadable", "internal/stateeval/kernel_boot.go:63-64", r.readError)
 		} else {
-			b.note("the record is unreadable, but the grub cmdline needs a change, so apply regenerates without reading it (internal/runner/stage_kernel.go:53-65)")
+			b.note("the record is unreadable, but the grub cmdline needs a change, so apply regenerates without reading it (internal/stateeval/kernel_boot.go:56-58)")
 		}
 		return b.done()
 	}
 	if !parsed {
 		if !changed {
-			b.blocker("kernel-boot-parse", "internal/runner/stage_kernel.go:56-58",
+			b.blocker("kernel-boot-parse", "internal/stateeval/kernel_boot.go:66-69",
 				fmt.Sprintf("needs attention: invalid kernel boot configuration state: %v", parseErr))
 		} else {
-			b.note("the record is unparseable, but the grub cmdline also needs a change, so apply regenerates the boot configuration without reading this file (internal/runner/stage_kernel.go:53-65)")
+			b.note("the record is unparseable, but the grub cmdline also needs a change, so apply regenerates the boot configuration without reading this file (internal/stateeval/kernel_boot.go:56-58)")
 		}
 		b.item.Fingerprint.Match = MatchUnknown
 		b.item.Fingerprint.Note = "record is unparseable"
@@ -1117,7 +987,7 @@ func (e *env) itemKernelBoot() Item {
 
 	if changed {
 		// apply rewrites /etc/default/grub and then regenerates unconditionally
-		// (internal/runner/stage_kernel.go:31-34, :66-70), so the recorded
+		// (internal/runner/stage_kernel.go:23-26, :56-58), so the recorded
 		// fingerprint is never compared. Reporting a mismatch here would invent
 		// a difference apply does not make.
 		b.item.Fingerprint.Match = MatchNA
@@ -1138,60 +1008,28 @@ func (e *env) itemKernelBoot() Item {
 	b.item.Summary["boot_args"] = fmt.Sprint(args)
 	if state.Version == 1 && state.Fingerprint == current {
 		b.item.Fingerprint.Match = MatchMatch
-		b.note("apply skips regenerating the boot configuration (internal/runner/stage_kernel.go:59-62)")
+		b.note("apply skips regenerating the boot configuration (internal/runner/stage_kernel.go:49-52)")
 	} else {
 		b.item.Fingerprint.Match = MatchMismatch
-		b.note("a mismatch is not a blocker: apply regenerates the boot configuration (internal/runner/stage_kernel.go:59-70)")
+		b.note("a mismatch is not a blocker: apply regenerates the boot configuration (internal/stateeval/kernel_boot.go:70-73)")
 	}
 	return b.done()
 }
 
-// detectBootConfigCommand replicates internal/runner/stage_kernel.go:87-127.
-// exec.LookPath and path checks only; nothing is executed.
+// detectBootConfigCommand is the package-level entry the kernel-boot item and
+// the kernel-boot gate both call; the judgement itself is
+// stateeval.DetectBootConfigCommand, observed through the status-side
+// BootConfigProbe. exec.LookPath and path checks only; nothing is executed.
 func (e *env) detectBootConfigCommand() (string, []string, error) {
-	if _, err := lookPath("update-grub"); err == nil {
-		return "update-grub", nil, nil
-	}
-	if _, err := lookPath("grub2-mkconfig"); err != nil {
-		return "", nil, errors.New("neither update-grub nor grub2-mkconfig found")
-	}
-	output, err := e.detectGrubOutputPath()
+	command, err := stateeval.DetectBootConfigCommand(bootConfigProbe{env: e}, e.root)
 	if err != nil {
 		return "", nil, err
 	}
-	return "grub2-mkconfig", []string{"-o", output}, nil
+	return command.Command, command.Args, nil
 }
 
 func (e *env) detectGrubOutputPath() (string, error) {
-	candidates := []string{}
-	if e.pathExists("/sys/firmware/efi") {
-		matches, err := filepath.Glob(e.path("/boot/efi/EFI/*/grub.cfg"))
-		if err != nil {
-			return "", err
-		}
-		sort.Strings(matches)
-		for _, match := range matches {
-			candidates = append(candidates, e.relativeToRoot(match))
-		}
-	}
-	candidates = append(candidates, "/boot/grub2/grub.cfg", "/boot/grub/grub.cfg")
-	for _, candidate := range candidates {
-		if e.pathExists(candidate) {
-			return candidate, nil
-		}
-	}
-	if e.pathExists("/boot/loader/entries") {
-		return "", fmt.Errorf("this system uses BootLoaderSpec entries under /boot/loader/entries but no grub.cfg was found in %s; install the grub2 tooling or regenerate the boot configuration manually", strings.Join(candidates, ", "))
-	}
-	return "", fmt.Errorf("cannot determine which boot configuration to regenerate: none of %s exists (uefi=%t)", strings.Join(candidates, ", "), e.pathExists("/sys/firmware/efi"))
-}
-
-func (e *env) relativeToRoot(path string) string {
-	root := strings.TrimSuffix(e.root, "/")
-	if root == "" {
-		return path
-	}
-	return strings.TrimPrefix(path, root)
+	return stateeval.DetectGrubOutputPath(bootConfigProbe{env: e}, e.root)
 }
 
 // -------------------------------------------------------------- sysctl ---
@@ -1243,7 +1081,7 @@ func (e *env) itemSysctlTransaction() Item {
 		return b.done()
 	}
 	if tx == nil {
-		b.blocker("sysctl-transaction-parse", "internal/runner/sysctl_ownership.go:91-93 (readSysctlState :48-50)",
+		b.blocker("sysctl-transaction-parse", "internal/runner/sysctl_ownership.go:119-121 (readSysctlState :25-27)",
 			fmt.Sprintf("read %s: %v", sysctlTxFile, r.readError))
 		return b.done()
 	}
@@ -1257,7 +1095,7 @@ func (e *env) itemSysctlTransaction() Item {
 		return b.done()
 	}
 	if tx.Version != 1 {
-		b.blocker("sysctl-transaction-version", "internal/runner/sysctl_ownership.go:94-97",
+		b.blocker("sysctl-transaction-version", "internal/runner/sysctl_ownership.go:122-125",
 			"unfinished sysctl transaction has different targets or physical bindings; resume original configuration")
 		return b.done()
 	}
@@ -1268,12 +1106,12 @@ func (e *env) itemSysctlTransaction() Item {
 		return b.done()
 	}
 	if string(existing) != tx.Before && string(existing) != tx.Content {
-		b.blocker("sysctl-transaction-conf-changed", "internal/runner/sysctl_ownership.go:98-100",
+		b.blocker("sysctl-transaction-conf-changed", "internal/runner/sysctl_ownership.go:126-128",
 			fmt.Sprintf("%s changed during unfinished sysctl transaction", sysctlConfFile))
 	}
 	b.item.Fingerprint.Match = MatchUnknown
-	b.item.Fingerprint.Note = "recomputing desired_digest needs the live MAC of every interface; a mismatch therefore does not necessarily mean apply blocks (internal/runner/sysctl_ownership.go:76-85, :62-69)"
-	b.note("see gate sysctl-retired-runtime for the retired-key runtime check (internal/runner/sysctl_ownership.go:272-274)")
+	b.item.Fingerprint.Note = "recomputing desired_digest needs the live MAC of every interface; a mismatch therefore does not necessarily mean apply blocks (internal/runner/sysctl_ownership.go:102-111, :88-95)"
+	b.note("see gate sysctl-retired-runtime for the retired-key runtime check (internal/stateeval/sysctl_gates.go:209-256)")
 	return b.done()
 }
 
@@ -1281,14 +1119,14 @@ func (e *env) itemSysctlOwnership() Item {
 	b := newItem("sysctl-ownership", sysctlOwnerFile, "file")
 	b.item.Fingerprint = ItemFingerprint{Match: MatchNA, Note: "this record carries no configuration fingerprint"}
 	b.item.Remedy = resetStateRemedy("sysctl-ownership",
-		"WARNING: 清除会触发 legacyOwnershipMissing 降级，把现有键标为 unowned，改变退役语义（internal/runner/sysctl_ownership.go:109-129）。")
+		"WARNING: 清除会触发 legacyOwnershipMissing 降级，把现有键标为 unowned，改变退役语义（internal/runner/sysctl_ownership.go:136-157）。")
 
 	ownership, r := e.readSysctlOwnership()
 	b.item.Exists = r.present
 	b.item.Readable = r.readable
 	b.item.ReadError = r.readError
 	if !r.present {
-		b.note("missing ownership history is not a blocker: apply degrades to \"preserve existing parameters and review retired keys manually\" (internal/runner/sysctl_ownership.go:109-115)")
+		b.note("missing ownership history is not a blocker: apply degrades to \"preserve existing parameters and review retired keys manually\" (internal/runner/sysctl_ownership.go:137-143)")
 		return b.done()
 	}
 	if !r.readable {
@@ -1296,14 +1134,14 @@ func (e *env) itemSysctlOwnership() Item {
 		return b.done()
 	}
 	if ownership == nil {
-		b.blocker("sysctl-ownership-parse", "internal/runner/sysctl_ownership.go:104-106 (readSysctlState :48-50)",
+		b.blocker("sysctl-ownership-parse", "internal/stateeval/sysctl_gates.go:134-136",
 			fmt.Sprintf("read %s: %v", sysctlOwnerFile, r.readError))
 		return b.done()
 	}
 	b.item.Summary["version"] = ownership.Version
 	b.item.Summary["entries"] = len(ownership.Entries)
 	b.item.Summary["unowned"] = len(ownership.Unowned)
-	b.note("see gates sysctl-ownership-version and sysctl-owned-edits for the two gates that read this record (internal/runner/sysctl_ownership.go:130-132 and :138-145)")
+	b.note("see gates sysctl-ownership-version and sysctl-owned-edits for the two gates that read this record (internal/stateeval/sysctl_gates.go:142-147 and :98-113)")
 	return b.done()
 }
 
@@ -1353,7 +1191,7 @@ func (e *env) itemMST() Item {
 	}
 	var selection mstSelection
 	if err := json.Unmarshal(r.data, &selection); err != nil {
-		b.blocker("mst-parse", "internal/runner/mst_config.go:267-269",
+		b.blocker("mst-parse", "internal/runner/mst_config.go:250-252",
 			fmt.Sprintf("parse %s: %v", mstSelectionFile, err))
 		return b.done()
 	}
@@ -1361,12 +1199,12 @@ func (e *env) itemMST() Item {
 	b.item.Summary["devices"] = len(selection.Devices)
 
 	if selection.SchemaVersion < 2 {
-		b.blocker("mst-legacy-schema", "internal/runner/mst_config.go:282-284",
+		b.blocker("mst-legacy-schema", "internal/runner/mst_config.go:265-267",
 			fmt.Sprintf("%s uses legacy schema and cannot be validated against current MST NET/PCI state", mstSelectionFile))
 		return b.done()
 	}
 	if len(selection.Devices) == 0 {
-		b.blocker("mst-no-devices", "internal/runner/mst_config.go:285-287",
+		b.blocker("mst-no-devices", "internal/runner/mst_config.go:268-270",
 			fmt.Sprintf("%s does not contain any mlxconfig devices", mstSelectionFile))
 		return b.done()
 	}
@@ -1374,24 +1212,24 @@ func (e *env) itemMST() Item {
 	for _, device := range selection.Devices {
 		path := strings.TrimSpace(device.Path)
 		if path == "" {
-			b.blocker("mst-empty-path", "internal/runner/mst_config.go:296",
+			b.blocker("mst-empty-path", "internal/runner/mst_config.go:279",
 				"persisted MST selection contains an empty device path")
 			continue
 		}
 		if seen[path] {
-			b.blocker("mst-duplicate", "internal/runner/mst_config.go:299",
+			b.blocker("mst-duplicate", "internal/runner/mst_config.go:282",
 				fmt.Sprintf("persisted MST selection contains duplicate device %s", path))
 		}
 		seen[path] = true
 		if _, err := os.Stat(e.path(path)); err != nil {
-			b.blocker("mst-device-unavailable", "internal/runner/mst_config.go:301-303",
+			b.blocker("mst-device-unavailable", "internal/runner/mst_config.go:285-287",
 				fmt.Sprintf("persisted MST device %s is not available: %v", path, err))
 		}
 	}
 	if len(b.item.Blockers) > 0 {
 		return b.done()
 	}
-	b.unknown("validateMSTSelection also compares each device against the live MST NET/PCI candidate list, which status does not query (internal/runner/mst_config.go:305-320)")
+	b.unknown("validateMSTSelection also compares each device against the live MST NET/PCI candidate list, which status does not query (internal/runner/mst_config.go:271-274 and :288-300)")
 	return b.done()
 }
 
@@ -1449,7 +1287,7 @@ func (e *env) itemRollbackTimer() Item {
 		b.item.Summary["deadline_seconds"] = e.bundle.Defaults.EffectiveNetworkRollbackSeconds()
 	}
 	if armed {
-		b.note(fmt.Sprintf("the automatic network rollback is still armed and will restore the previous configuration in %d seconds; this does not block apply, but it will silently undo it (internal/runner/network_rollback.go:111-118)", e.rollbackSeconds()))
+		b.note(fmt.Sprintf("the automatic network rollback is still armed and will restore the previous configuration in %d seconds; this does not block apply, but it will silently undo it (internal/runner/network_rollback.go:89-96)", e.rollbackSeconds()))
 		b.note("restore immediately: systemctl start " + rollbackService)
 		b.note("cancel it:          systemctl stop " + rollbackTimerUnit)
 	}
@@ -1523,19 +1361,19 @@ func (e *env) itemNetworkWorker() Item {
 		b.item.Summary["request_size"] = requestInfo.Size()
 		b.item.Summary["request_mode"] = requestInfo.Mode().Perm().String()
 		if !requestInfo.Mode().IsRegular() || requestInfo.Mode().Perm() != 0o600 {
-			b.blocker("network-worker-permissions", "internal/runner/network_worker.go:169-175",
+			b.blocker("network-worker-permissions", "internal/runner/network_worker.go:160-166",
 				"invalid network worker request permissions")
 		}
 		if data, err := os.ReadFile(e.path(workerRequestFile)); err == nil {
 			summary, hasApp, parseErr := summarizeWorkerRequest(data)
 			if parseErr != nil {
-				b.blocker("network-worker-parse", "internal/runner/network_worker.go:181-183", parseErr.Error())
+				b.blocker("network-worker-parse", "internal/runner/network_worker.go:171-174", parseErr.Error())
 			} else {
 				for key, value := range summary {
 					b.item.Summary[key] = value
 				}
 				if !hasApp {
-					b.blocker("network-worker-missing-app", "internal/runner/network_worker.go:184-186",
+					b.blocker("network-worker-missing-app", "internal/runner/network_worker.go:175-177",
 						"missing network worker configuration")
 				}
 			}
@@ -1548,10 +1386,10 @@ func (e *env) itemNetworkWorker() Item {
 		var output networkWorkerOutput
 		if err := json.Unmarshal(resultRead.data, &output); err != nil {
 			// apply returns the raw JSON error here, with no wrapper.
-			b.blocker("network-worker-result-parse", "internal/runner/network_worker.go:118-121", err.Error())
-			b.note("apply returns the raw JSON error for " + workerResultFile + " (internal/runner/network_worker.go:118-121)")
+			b.blocker("network-worker-result-parse", "internal/runner/network_worker.go:110-112", err.Error())
+			b.note("apply returns the raw JSON error for " + workerResultFile + " (internal/runner/network_worker.go:110-112)")
 		} else if output.Error != "" {
-			b.blocker("network-worker-failed", "internal/runner/network_worker.go:122-124",
+			b.blocker("network-worker-failed", "internal/runner/network_worker.go:113-115",
 				fmt.Sprintf("network worker failed: %s; see %s", output.Error, workerLogFile))
 		}
 	}
@@ -1566,7 +1404,7 @@ func (e *env) itemNetworkWorker() Item {
 		b.item.Summary["unit_state"] = state
 		alive := state == "active" || state == "activating" || state == "reloading" || state == "deactivating"
 		if !alive && requestPresent && !resultRead.present {
-			b.blocker("network-worker-no-result", "internal/runner/network_worker.go:81-87",
+			b.blocker("network-worker-no-result", "internal/runner/network_worker.go:72-78",
 				fmt.Sprintf("network worker unit %s is %s but no result file %s was written; inspect %s and %s",
 					networkWorkerUnit, state, workerResultFile, workerLogFile, "systemctl status "+networkWorkerUnit))
 		}
@@ -1695,7 +1533,7 @@ func (e *env) itemTmpJournal() Item {
 			malformed++
 			continue
 		}
-		if processAlive(pid) {
+		if stateeval.ProcessAlive(processSignalProbe{}, pid) {
 			alive++
 		} else {
 			dead++
