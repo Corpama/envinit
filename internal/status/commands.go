@@ -2,11 +2,11 @@ package status
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"os/exec"
 	"strings"
 	"time"
+
+	"envinit/internal/stateeval"
 )
 
 // Read-only external commands. Nothing in this file starts, stops, reloads or
@@ -16,28 +16,24 @@ import (
 
 const queryTimeout = 5 * time.Second
 
-// lookPath only resolves an executable on PATH; it never runs it.
+// lookPath only resolves an executable on PATH; it never runs it. Nothing in
+// internal/stateeval defines it: it is the observation the bootConfigProbe and
+// backendSystemQuery adapters are built on.
 func lookPath(name string) (string, error) { return exec.LookPath(name) }
 
+// serviceActive is status's implementation of the BackendSystemQuery
+// capability method ServiceIsActive, and it is what
+// internal/stateeval/backend_detect.go:55 (ServiceActive) asks once it has
+// confirmed that systemctl resolves on PATH.
+//
+// It is deliberately not re-expressed as a stateeval call: it *is* the adapter
+// the shared judgement calls, so delegating would recurse. The decision it
+// feeds — "is this service active" — is stateeval's.
 func serviceActive(service string) bool {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return false
 	}
 	return exec.Command("systemctl", "is-active", "--quiet", service).Run() == nil
-}
-
-// detectIfcfgNetworkBackend replicates internal/runner/platform.go:48-58.
-func detectIfcfgNetworkBackend() string {
-	if serviceActive("network") {
-		return "network"
-	}
-	if serviceActive("NetworkManager") {
-		return "networkmanager"
-	}
-	if _, err := exec.LookPath("nmcli"); err == nil {
-		return "networkmanager"
-	}
-	return "networkmanager"
 }
 
 // unitActiveState returns `systemctl is-active <unit>` output verbatim.
@@ -72,47 +68,32 @@ func timerArmed(unit string) (armed bool, detail string, available bool) {
 	}
 }
 
-// interfaceAddresses replicates internal/runner/network_topology.go:110-134.
-// `ip -j -4 address show` is a query; it never changes an interface.
+// interfaceAddresses is internal/stateeval/topology_probe.go:87
+// (InterfaceAddresses) over the addressQuery adapter: the adapter runs
+// `ip -j -4 address show dev <name>` and returns the raw stdout, and stateeval
+// decodes it, so the decode-error text now comes from stateeval.
+//
+// Under an offline --root the adapter refuses to run the query at all, because
+// this host's live addresses would describe the wrong machine. The caller must
+// treat that refusal as "unknown", never as "no finding"; the topology gates
+// already report unknown for an undecidable check.
 func (e *env) interfaceAddresses(name string) ([]string, error) {
-	if _, err := exec.LookPath("ip"); err != nil {
-		return nil, fmt.Errorf("ip command not available")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ip", "-j", "-4", "address", "show", "dev", name).Output()
-	if err != nil {
-		return nil, err
-	}
-	var links []struct {
-		AddrInfo []struct {
-			Local  string `json:"local"`
-			Prefix int    `json:"prefixlen"`
-		} `json:"addr_info"`
-	}
-	if err := json.Unmarshal(out, &links); err != nil {
-		return nil, fmt.Errorf("decode addresses for %s: %w", name, err)
-	}
-	var result []string
-	for _, link := range links {
-		for _, addr := range link.AddrInfo {
-			result = append(result, fmt.Sprintf("%s/%d", addr.Local, addr.Prefix))
-		}
-	}
-	return result, nil
+	return stateeval.InterfaceAddresses(addressQuery{env: e}, name)
 }
 
-// sysctlRuntime reads a live sysctl value with `sysctl -n`, exactly like
-// internal/runner/sysctl_ownership.go:264. `sysctl -n` only reads.
+// sysctlRuntime reads one live sysctl value through the sysctlRuntimeSource
+// adapter — the unnormalised stdout of `sysctl -n <key>`, which is what
+// internal/stateeval/sysctl_gates.go:209 (RetiredSysctlKey) consumes — and
+// normalises it with internal/stateeval/sysctl.go:11 (NormalizedSysctlValue).
+//
+// The adapter is constructed without an env, so this package-level wrapper
+// cannot refuse under an offline --root on its own; the caller that reaches it
+// (gate sysctl-retired-runtime) already reports unknown and returns before any
+// query when --root is not the live filesystem.
 func sysctlRuntime(key string) (string, error) {
-	if _, err := exec.LookPath("sysctl"); err != nil {
-		return "", fmt.Errorf("sysctl command not available")
+	res := sysctlRuntimeSource{}.SysctlRuntimeValue(key)
+	if !res.OK() {
+		return "", res.Err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "sysctl", "-n", key).Output()
-	if err != nil {
-		return "", err
-	}
-	return normalizedSysctlValue(string(out)), nil
+	return stateeval.NormalizedSysctlValue(string(res.Data)), nil
 }
