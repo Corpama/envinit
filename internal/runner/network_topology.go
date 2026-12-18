@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -87,132 +88,46 @@ func containsString(items []string, value string) bool {
 }
 
 // Validate every destructive transition before taking down any interface.
+//
+// The judgement itself lives in internal/stateeval so that a read-only caller
+// can run the same comparison against its own view of the machine. This wrapper
+// keeps everything that is App state — whether there is a transaction at all,
+// whether this is a dry run, and whether the bundle applies the network
+// immediately — and turns the violation stateeval reports back into the error
+// apply has always returned, with the identical text.
 func (a *App) preflightNetworkTopology(next networkTopology) error {
 	tx := a.networkTransaction
 	if tx == nil || a.DryRun || !a.Bundle.ApplyNetworkImmediately() {
 		return nil
 	}
-	if !a.configureManagementNetwork() && tx.Old.Topology.Backend != next.Backend {
-		for _, link := range tx.Old.Topology.Links {
-			if link.Role == "mgmt" {
-				return fmt.Errorf("cannot switch network backend while preserving management network")
-			}
-		}
+	violation, err := stateeval.TopologyPreflight(stateeval.TopologyPreflightInput{
+		Old:                        tx.Old.Topology,
+		Next:                       next,
+		Writes:                     tx.Writes,
+		ConfigureManagementNetwork: a.configureManagementNetwork(),
+		Root:                       a.Root,
+	}, a.topologyPreflightProbe())
+	if err != nil {
+		return err
 	}
-	for _, old := range tx.Old.Topology.Links {
-		if old.Role == "mgmt" && !a.configureManagementNetwork() {
-			continue
-		}
-		want, ok := topologyLink(next, old.Name)
-		if ok && reflect.DeepEqual(old, want) && tx.Old.Topology.Backend == next.Backend {
-			continue
-		}
-		name, err := a.actualOwnedLink(old)
-		if err != nil {
-			return err
-		}
-		if name == "" {
-			continue
-		}
-		master := a.interfaceMaster(name)
-		if master != "" && master != old.Master && master != want.Master {
-			return fmt.Errorf("interface %s has external master %s", name, master)
-		}
-		addresses, err := a.interfaceAddresses(name)
-		if err != nil {
-			return err
-		}
-		for _, address := range addresses {
-			if address != old.Address && address != want.Address {
-				return fmt.Errorf("interface %s has unmanaged address %s; cannot retire its topology", name, address)
-			}
-		}
-		if old.Bond {
-			members := strings.Fields(readOptionalTrim(a.targetPath(filepath.Join("/sys/class/net", name, "bonding/slaves"))))
-			for _, member := range members {
-				owned := false
-				for _, candidate := range tx.Old.Topology.Links {
-					if candidate.Master == old.Name {
-						actual, e := a.actualOwnedLink(candidate)
-						if e != nil {
-							return e
-						}
-						owned = owned || actual == member
-					}
-				}
-				if !owned {
-					return fmt.Errorf("bond %s contains unmanaged member %s", name, member)
-				}
-			}
-		}
-	}
-	for _, want := range next.Links {
-		if want.Role == "mgmt" && !a.configureManagementNetwork() {
-			continue
-		}
-		if !want.Bond {
-			name, err := a.actualOwnedLink(want)
-			if err != nil {
-				return err
-			}
-			if name != "" {
-				var previous ownedNetworkLink
-				for _, old := range tx.Old.Topology.Links {
-					if !old.Bond && strings.EqualFold(old.MAC, want.MAC) {
-						previous = old
-						break
-					}
-				}
-				master := a.interfaceMaster(name)
-				if master != "" && master != previous.Master && !(master == want.Master && len(tx.Writes) > 0) {
-					return fmt.Errorf("target physical port %s has unmanaged master %s", name, master)
-				}
-				if previous.Name == "" {
-					addresses, err := a.interfaceAddresses(name)
-					if err != nil {
-						return err
-					}
-					for _, address := range addresses {
-						if address != want.Address {
-							return fmt.Errorf("target physical port %s has unmanaged address %s", name, address)
-						}
-					}
-				}
-			}
-		}
-		// The target name must be free, or held by a port this transaction owns
-		// and may therefore move aside. Checking it here keeps an occupied name
-		// from being discovered only after live objects were already retired.
-		if !want.Bond && a.interfaceExists(want.Name) {
-			mac, err := a.readMAC(want.Name)
-			if err != nil {
-				return err
-			}
-			if !strings.EqualFold(mac, want.MAC) {
-				owned := false
-				for _, old := range tx.Old.Topology.Links {
-					if !old.Bond && old.Name == want.Name && strings.EqualFold(old.MAC, mac) {
-						owned = true
-						break
-					}
-				}
-				if !owned {
-					return fmt.Errorf("target interface name %s is occupied by unowned physical port %s; free the name before changing the network", want.Name, mac)
-				}
-			}
-		}
-		if !a.interfaceExists(want.Name) {
-			continue
-		}
-		if want.Bond {
-			old, owned := topologyLink(tx.Old.Topology, want.Name)
-			prepared := tx.Writes[ifcfgPath(want.Name)] != "" || tx.Writes[filepath.Join(netplanDir, "00-kunlun-bond.yaml")] != ""
-			if (!owned || !old.Bond) && !prepared {
-				return fmt.Errorf("bond target %s exists without topology ownership", want.Name)
-			}
-		}
+	if violation != nil {
+		return errors.New(violation.Message)
 	}
 	return nil
+}
+
+// topologyPreflightProbe is the live implementation of
+// stateeval.TopologyPreflightProbe. It declares no observation of its own: each
+// embedded value is the exact live capability the preflight used before the
+// comparison moved, so no probe is added, removed or reordered.
+type topologyPreflightProbe struct {
+	appInterfaceObserver
+	hostFileReader
+	hostSysfsMACReader
+}
+
+func (a *App) topologyPreflightProbe() topologyPreflightProbe {
+	return topologyPreflightProbe{appInterfaceObserver: a.interfaceObserver()}
 }
 
 func (a *App) retireNetworkTopology(next networkTopology) error {
