@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 // The tests below run against a temporary --root. That is deliberate: it keeps
@@ -367,28 +370,28 @@ func TestFingerprintVariantsDifferWhenApplyNetworkImmediatelyIsSet(t *testing.T)
 	enabled := true
 	withFlag.Defaults.ApplyNetworkImmediately = &enabled
 
-	fpA, err := applyFingerprint(withFlag, record)
+	fpA, err := stateeval.ApplyConfigurationFingerprint(withFlag, record)
 	if err != nil {
 		t.Fatalf("variant A: %v", err)
 	}
-	withoutFlag := withFlag
-	withoutFlag.Defaults.ApplyNetworkImmediately = nil
-	fpB, err := applyFingerprint(withoutFlag, record)
+	fpB, err := stateeval.NetworkTransactionFingerprint(withFlag, record)
 	if err != nil {
 		t.Fatalf("variant B: %v", err)
 	}
 	if fpA == fpB {
 		t.Fatal("variant A and variant B must differ when apply_network_immediately is set")
 	}
+	// The shared variant B must leave the caller's bundle untouched.
+	if withFlag.Defaults.ApplyNetworkImmediately == nil {
+		t.Fatal("NetworkTransactionFingerprint modified the caller's bundle")
+	}
 
 	unset := spec.Bundle{}
-	fpA2, err := applyFingerprint(unset, record)
+	fpA2, err := stateeval.ApplyConfigurationFingerprint(unset, record)
 	if err != nil {
 		t.Fatalf("variant A (unset): %v", err)
 	}
-	unsetCopy := unset
-	unsetCopy.Defaults.ApplyNetworkImmediately = nil
-	fpB2, err := applyFingerprint(unsetCopy, record)
+	fpB2, err := stateeval.NetworkTransactionFingerprint(unset, record)
 	if err != nil {
 		t.Fatalf("variant B (unset): %v", err)
 	}
@@ -396,7 +399,7 @@ func TestFingerprintVariantsDifferWhenApplyNetworkImmediatelyIsSet(t *testing.T)
 		t.Fatal("variant A and variant B must be identical when apply_network_immediately is unset")
 	}
 
-	other, err := applyFingerprint(withFlag, spec.MachineRecord{Hostname: "node-02", FromInventory: true})
+	other, err := stateeval.ApplyConfigurationFingerprint(withFlag, spec.MachineRecord{Hostname: "node-02", FromInventory: true})
 	if err != nil {
 		t.Fatalf("other record: %v", err)
 	}
@@ -728,4 +731,225 @@ func sortedStrings(set map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// ------------------------------------------------- rewired judgement paths ---
+//
+// The symbols below used to be hand-written copies of internal/runner's
+// judgements. They now call internal/stateeval through the adapters in
+// reader.go, so these tests assert behaviour rather than a second
+// implementation, and each one fails if the call is pointed back at a local
+// copy or the adapter wiring is broken.
+
+func TestMatchMachineRefusesToAutoMatchUnderAnOfflineRoot(t *testing.T) {
+	records := []spec.MachineRecord{
+		{Hostname: "node-01", FromInventory: true},
+		{Hostname: "node-02", FromInventory: true},
+	}
+	e := &env{root: t.TempDir(), offlineRoot: true}
+
+	// The status-only guard: under --root status inspects another machine's
+	// state directory, so auto-matching this host would describe the wrong
+	// machine. apply has no such mode and no such guard. The refusal must be
+	// the --root refusal itself, not the generic "could not auto-match"
+	// verdict the shared judgement returns when nothing matched.
+	got, err := e.matchMachine(records, "")
+	if err == nil {
+		t.Fatalf("matchMachine auto-matched %q under an offline --root; status must refuse and ask for --host", got.Hostname)
+	}
+	if !strings.Contains(err.Error(), "cannot auto-match the current machine under --root") {
+		t.Fatalf("error = %v, want the status-only --root refusal", err)
+	}
+	if !strings.Contains(err.Error(), "--host") {
+		t.Fatalf("error = %v, want it to tell the operator to pass --host", err)
+	}
+
+	// An explicitly named host is still resolved, by the shared judgement.
+	named, err := e.matchMachine(records, "node-02")
+	if err != nil {
+		t.Fatalf("matchMachine(--host): %v", err)
+	}
+	if named.Hostname != "node-02" {
+		t.Fatalf("record = %q, want node-02", named.Hostname)
+	}
+	if _, err := e.matchMachine(records, "no-such-host"); err == nil {
+		t.Fatal("an unknown --host must be an error")
+	}
+
+	// A live root takes the auto-match path of the shared judgement.
+	live := &env{root: "/", offlineRoot: false}
+	if _, err := live.matchMachine(records, ""); err == nil {
+		t.Fatal("auto-matching against a two-record inventory with no matching host must fail")
+	}
+}
+
+func TestLocalIPv4sAgreesWithAnIndependentEnumeration(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Skipf("cannot enumerate interfaces: %v", err)
+	}
+	var want []string
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet.IP == nil || ipNet.IP.To4() == nil {
+				continue
+			}
+			want = append(want, ipNet.IP.String())
+		}
+	}
+	sort.Strings(want)
+
+	if got := localIPv4s(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("localIPv4s() = %v, want %v", got, want)
+	}
+	if got := stateeval.LocalIPv4s(hostLocalAddresses{}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("stateeval.LocalIPv4s(hostLocalAddresses{}) = %v, want %v", got, want)
+	}
+}
+
+func TestReadSysfsInterfaceMACPrefersThePermanentAddress(t *testing.T) {
+	root := t.TempDir()
+	netDir := filepath.Join(root, "sys/class/net")
+
+	// An enslaved NIC exposes its permanent address under bonding_slave; the
+	// ordinary address file may instead carry the bond's runtime MAC.
+	makeFile(t, filepath.Join(netDir, "slave", "bonding_slave", "perm_hwaddr"), "aa:bb:cc:dd:ee:03\n")
+	makeFile(t, filepath.Join(netDir, "slave", "address"), "aa:bb:cc:dd:ee:98\n")
+	makeFile(t, filepath.Join(netDir, "perm", "perm_address"), "aa:bb:cc:dd:ee:02\n")
+	makeFile(t, filepath.Join(netDir, "perm", "address"), "aa:bb:cc:dd:ee:99\n")
+	makeFile(t, filepath.Join(netDir, "plain", "address"), "AA:BB:CC:DD:EE:01\n")
+	makeFile(t, filepath.Join(netDir, "garbage", "address"), "not-a-mac\n")
+	makeFile(t, filepath.Join(netDir, "bond0", "address"), "aa:bb:cc:dd:ee:07\n")
+	makeFile(t, filepath.Join(netDir, "bond0", "bonding", "slaves"), "slave\n")
+
+	cases := []struct {
+		name string
+		mac  string
+		ok   bool
+	}{
+		{"slave", "aa:bb:cc:dd:ee:03", true},
+		{"perm", "aa:bb:cc:dd:ee:02", true},
+		{"plain", "aa:bb:cc:dd:ee:01", true},
+		{"garbage", "", false},
+		{"absent", "", false},
+	}
+	for _, tc := range cases {
+		mac, ok := readSysfsInterfaceMAC(netDir, tc.name)
+		if mac != tc.mac || ok != tc.ok {
+			t.Errorf("readSysfsInterfaceMAC(%q) = %q, %t; want %q, %t", tc.name, mac, ok, tc.mac, tc.ok)
+		}
+	}
+
+	// The index the shared judgement builds must skip the aggregate so its
+	// runtime MAC cannot shadow a member's permanent one.
+	byMAC, macs, err := localInterfaceIndex(root)
+	if err != nil {
+		t.Fatalf("localInterfaceIndex: %v", err)
+	}
+	if byMAC["aa:bb:cc:dd:ee:07"] != "" {
+		t.Fatalf("index = %v, want the bond excluded", byMAC)
+	}
+	if byMAC["aa:bb:cc:dd:ee:03"] != "slave" || byMAC["aa:bb:cc:dd:ee:01"] != "plain" {
+		t.Fatalf("index = %v, want the permanent addresses of the physical NICs", byMAC)
+	}
+	if !sort.StringsAreSorted(macs) {
+		t.Fatalf("macs = %v, want a sorted slice", macs)
+	}
+
+	// readMAC resolves the directory against the root itself.
+	e := &env{root: root, offlineRoot: true}
+	if mac, err := e.readMAC("plain"); err != nil || mac != "aa:bb:cc:dd:ee:01" {
+		t.Fatalf("readMAC(plain) = %q, %v; want aa:bb:cc:dd:ee:01, nil", mac, err)
+	}
+	if _, err := e.readMAC("absent"); err == nil {
+		t.Fatal("readMAC of an interface with no readable address must be an error")
+	}
+	if !e.interfaceExists("plain") || e.interfaceExists("absent") {
+		t.Fatal("interfaceExists must report a directory below the root and nothing else")
+	}
+}
+
+func TestInterfaceAddressesRefusesAnOfflineRootAndTheGateStaysUnknown(t *testing.T) {
+	e := &env{root: t.TempDir(), offlineRoot: true}
+
+	addrs, err := e.interfaceAddresses("eth0")
+	if err == nil {
+		t.Fatalf("interfaceAddresses under an offline --root = %v, nil; it must refuse instead of describing this host", addrs)
+	}
+	if !strings.Contains(err.Error(), e.root) {
+		t.Fatalf("error = %v, want the refusal to name the alternate root", err)
+	}
+
+	// The refusal must never become "no finding": the gate stays unknown.
+	report := collectAt(t, e.root, Options{})
+	gate := gateByID(t, report, "topology-unmanaged-address")
+	if gate.Blocking != BlockingUnknown {
+		t.Fatalf("gate blocking = %q, want unknown", gate.Blocking)
+	}
+}
+
+func TestRewiredPureJudgementsBehaveLikeTheSharedOnes(t *testing.T) {
+	if got := contentDigest(nil); got != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+		t.Fatalf("contentDigest(empty) = %q, want the sha256 of no bytes", got)
+	}
+	if got, want := ifcfgPath("eth0"), "/etc/sysconfig/network-scripts/ifcfg-eth0"; got != want {
+		t.Fatalf("ifcfgPath(eth0) = %q, want %q", got, want)
+	}
+
+	owned := []string{
+		"/etc/netplan/00-kunlun-bond.yaml",
+		"/etc/netplan/10-kunlun-eth0.yaml",
+		"/etc/sysconfig/network-scripts/ifcfg-eth0",
+		"/etc/sysconfig/network-scripts/route-eth0",
+		"/etc/sysconfig/network-scripts/rule-eth0",
+		"/usr/local/sbin/kunlun-config_rt_eth0.sh",
+		"/etc/networkd-dispatcher/routable.d/config_rt_eth0.sh",
+		"/etc/NetworkManager/dispatcher.d/90-kunlun-rdma-routes",
+	}
+	for _, path := range owned {
+		if !ownedNetworkPath(path) {
+			t.Errorf("ownedNetworkPath(%q) = false, want true", path)
+		}
+	}
+	for _, path := range []string{
+		"/etc/netplan/99-other.yaml",
+		"/etc/sysconfig/network-scripts/other-eth0",
+		"/usr/local/sbin/config_rt_eth0.sh",
+		"/etc/networkd-dispatcher/routable.d/kunlun-config_rt_eth0.sh",
+		"/etc/NetworkManager/dispatcher.d/90-other",
+	} {
+		if ownedNetworkPath(path) {
+			t.Errorf("ownedNetworkPath(%q) = true, want false", path)
+		}
+	}
+
+	if key, value, ok := parseSysctlLine("net.ipv4.ip_forward = 1"); !ok || key != "net.ipv4.ip_forward" || value != "1" {
+		t.Fatalf("parseSysctlLine = %q, %q, %t", key, value, ok)
+	}
+	if _, _, ok := parseSysctlLine("# comment"); ok {
+		t.Fatal("a comment line is not a setting")
+	}
+	if got := normalizedSysctlValue("1  2\n"); got != "1 2" {
+		t.Fatalf("normalizedSysctlValue = %q, want %q", got, "1 2")
+	}
+	if got := sysctlInterface("net.ipv4.conf.eth0.rp_filter"); got != "eth0" {
+		t.Fatalf("sysctlInterface = %q, want eth0", got)
+	}
+	if got := sysctlInterface("net.ipv4.ip_forward"); got != "" {
+		t.Fatalf("sysctlInterface of a non-per-interface key = %q, want empty", got)
+	}
+
+	dir := t.TempDir()
+	path := makeFile(t, filepath.Join(dir, "attribute"), "  eth0 eth1 \n")
+	if got := readOptionalTrim(path); got != "eth0 eth1" {
+		t.Fatalf("readOptionalTrim = %q, want %q", got, "eth0 eth1")
+	}
+	if got := readOptionalTrim(filepath.Join(dir, "absent")); got != "" {
+		t.Fatalf("readOptionalTrim(absent) = %q, want empty", got)
+	}
 }

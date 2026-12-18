@@ -1,30 +1,25 @@
 package status
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"os"
-	"path/filepath"
-	"slices"
-	"sort"
 	"strings"
 
 	"envinit/internal/bundle"
 	"envinit/internal/inventory"
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 // State paths and record shapes are declared in stateeval.go as aliases of
 // internal/stateeval, the single definition shared with internal/runner.
 
-// requiredKernelCmdline mirrors internal/runner/stage_kernel.go. It stays a
-// local vocabulary list, not a path or a record shape.
+// requiredKernelCmdline is the kernel parameter list internal/runner uses
+// (internal/runner/stage_kernel.go:15). internal/stateeval does not own it — it
+// is neither a path nor a record shape — so it stays a local vocabulary list.
 var requiredKernelCmdline = []string{"rw", "biosdevname=0", "iommu=pt", "mitigations=off", "nokaslr"}
 
 // env is the resolved observation context.
@@ -123,17 +118,24 @@ func newEnv(opts Options, root string, stderr io.Writer) (*env, error) {
 	e.machine = machine
 	e.haveMachine = true
 
-	fpA, err := applyFingerprint(b, record)
+	// Both digests come from internal/stateeval: variant A is
+	// ApplyConfigurationFingerprint (internal/stateeval/fingerprint.go:33),
+	// variant B is NetworkTransactionFingerprint
+	// (internal/stateeval/fingerprint.go:62), which nils
+	// defaults.apply_network_immediately on its own copy of the bundle, so the
+	// caller's bundle is never modified.
+	//
+	// source is the matched inventory record, not the resolved machine:
+	// runner's App sets applySourceRecord/hasApplySourceRecord in New() and uses
+	// it whenever it is present, so using the resolved MachineConfig here would
+	// produce a different digest than apply.
+	fpA, err := stateeval.ApplyConfigurationFingerprint(b, record)
 	if err != nil {
 		return nil, configErrorf("compute configuration fingerprint: %w", err)
 	}
 	e.fpApply = fpA
 
-	// Variant B: internal/runner/network_transaction.go:189-195 nils
-	// ApplyNetworkImmediately on a copy of the App before hashing.
-	networkBundle := b
-	networkBundle.Defaults.ApplyNetworkImmediately = nil
-	fpB, err := applyFingerprint(networkBundle, record)
+	fpB, err := stateeval.NetworkTransactionFingerprint(b, record)
 	if err != nil {
 		return nil, configErrorf("compute network transaction fingerprint: %w", err)
 	}
@@ -185,38 +187,11 @@ func (e *env) fingerprints() Fingerprints {
 	}
 }
 
-// applyFingerprint replicates internal/runner/apply_progress.go:232-253.
-// Source must be the matched inventory record, not the resolved machine:
-// runner's App sets applySourceRecord/hasApplySourceRecord in New() and uses it
-// whenever it is present, so using the resolved MachineConfig here would
-// produce a different digest than apply.
-func applyFingerprint(b spec.Bundle, source any) (string, error) {
-	applyBundle := b
-	applyBundle.Check = spec.CheckConfig{}
-	applyBundle.ApplyTimeouts = spec.ApplyTimeouts{}
-	applyBundle.StageChecks = nil
-	payload := struct {
-		Bundle any `json:"bundle"`
-		Source any `json:"inventory_record"`
-	}{Bundle: applyBundle, Source: source}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("encode resolved apply configuration: %w", err)
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
-}
-
 // ------------------------------------------------------------------ paths ---
 
-func resolveTargetPath(root, systemPath string) string {
-	if root == "/" || root == "" {
-		return systemPath
-	}
-	return filepath.Join(root, strings.TrimPrefix(systemPath, "/"))
-}
-
-func (e *env) path(systemPath string) string { return resolveTargetPath(e.root, systemPath) }
+// path maps a system path into the alternate root this run observes. The
+// mapping is internal/stateeval/filepaths.go:22 (ResolveTargetPath).
+func (e *env) path(systemPath string) string { return stateeval.ResolveTargetPath(e.root, systemPath) }
 
 func (e *env) pathExists(systemPath string) bool {
 	_, err := os.Stat(e.path(systemPath))
@@ -230,6 +205,11 @@ type readResult struct {
 	readError string
 }
 
+// readFile is status's own observation of a state file. It deliberately keeps
+// only the error text, and is NOT used to feed a stateeval.Result: the shared
+// judgements return Result.Err verbatim, so the read paths that go through
+// stateeval use observeStateFile (reader.go) instead, which carries the error
+// value.
 func (e *env) readFile(systemPath string) readResult {
 	path := e.path(systemPath)
 	data, err := os.ReadFile(path)
@@ -255,194 +235,54 @@ func (e *env) statFile(systemPath string) (exists bool, size int64, mode string,
 }
 
 // ------------------------------------------------------- machine matching ---
-//
-// matchMachine is a read-only replica of
-// internal/runner/machine_match.go:15-69. runner's copy is unexported and the
-// write scope forbids editing internal/runner, so it is duplicated here; the
-// ordering (hostname, then local IPv4, then local MAC) must stay identical or
-// status would fingerprint a different record than apply.
 
+// matchMachine selects the inventory record this run is about.
+//
+// The judgement is internal/stateeval/machine_select.go:96 (SelectMachine):
+// a non-blank host short-circuits to a MatchesRecord lookup, otherwise the
+// record is auto-matched from live host state in the fixed order hostname,
+// local IPv4 addresses, local MAC addresses. status supplies the host facts
+// through the hostMachineFacts adapter and the MAC index it already built.
+//
+// The --root guard below is status-only and stays. status can inspect another
+// machine's state directory offline; auto-matching from this host's hostname
+// and addresses would then describe the wrong machine. apply has no such mode,
+// so internal/runner has no such guard. An explicitly named host is still
+// resolved, exactly as before.
 func (e *env) matchMachine(records []spec.MachineRecord, host string) (spec.MachineRecord, error) {
-	if strings.TrimSpace(host) != "" {
-		for _, record := range records {
-			if matchesRecord(record, host) {
-				return record, nil
-			}
-		}
-		return spec.MachineRecord{}, fmt.Errorf("inventory does not contain host %q", host)
-	}
-	if e.offlineRoot {
+	if strings.TrimSpace(host) == "" && e.offlineRoot {
 		return spec.MachineRecord{}, errors.New("cannot auto-match the current machine under --root; pass --host with a hostname/mgmt_ip from the inventory")
 	}
-
-	hostname, _ := os.Hostname()
-	localIPs := localIPv4s()
-
-	var hostnameMatches []spec.MachineRecord
-	for _, record := range records {
-		if hostname != "" && (strings.EqualFold(record.Hostname, hostname) || strings.EqualFold(record.HostID, hostname)) {
-			hostnameMatches = append(hostnameMatches, record)
-		}
-	}
-	if len(hostnameMatches) == 1 {
-		return hostnameMatches[0], nil
-	}
-
-	var ipMatches []spec.MachineRecord
-	for _, record := range records {
-		if slices.Contains(localIPs, strings.TrimSpace(record.MgmtIP)) {
-			ipMatches = append(ipMatches, record)
-			continue
-		}
-		for _, item := range record.RDMA {
-			if slices.Contains(localIPs, strings.TrimSpace(item.IP)) {
-				ipMatches = append(ipMatches, record)
-				break
-			}
-		}
-	}
-	if len(ipMatches) == 1 {
-		return ipMatches[0], nil
-	}
-
-	var macMatches []spec.MachineRecord
-	for _, record := range records {
-		for _, mac := range recordMACs(record) {
-			if slices.Contains(e.localMACs, mac) {
-				macMatches = append(macMatches, record)
-				break
-			}
-		}
-	}
-	if len(macMatches) == 1 {
-		return macMatches[0], nil
-	}
-
-	return spec.MachineRecord{}, errors.New("failed to auto-match the current machine; specify --host with a hostname/mgmt_ip from the inventory, or add MAC addresses to the inventory")
+	return stateeval.SelectMachine(records, host, e.localMACs, hostMachineFacts{})
 }
 
-func matchesRecord(record spec.MachineRecord, host string) bool {
-	host = strings.TrimSpace(host)
-	if strings.EqualFold(strings.TrimSpace(record.HostID), host) {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(record.Hostname), host) {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(record.MgmtIP), host) {
-		return true
-	}
-	for _, mac := range recordMACs(record) {
-		if strings.EqualFold(mac, host) {
-			return true
-		}
-	}
-	return false
-}
+// localIPv4s is the IPv4 observation the hostMachineFacts adapter hands to the
+// shared judgements. The judgement is internal/stateeval/machine_select.go:60
+// (LocalIPv4s); the enumeration itself is the hostLocalAddresses adapter.
+func localIPv4s() []string { return stateeval.LocalIPv4s(hostLocalAddresses{}) }
 
-func localIPv4s() []string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, iface := range ifaces {
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range addrs {
-			ipNet, ok := addr.(*net.IPNet)
-			if !ok || ipNet.IP == nil || ipNet.IP.To4() == nil {
-				continue
-			}
-			out = append(out, ipNet.IP.String())
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func recordMACs(record spec.MachineRecord) []string {
-	out := make([]string, 0, 6)
-	for _, raw := range []string{record.MgmtMAC1, record.MgmtMAC2} {
-		if mac, err := spec.NormalizeMAC(raw); err == nil && mac != "" {
-			out = append(out, mac)
-		}
-	}
-	for _, item := range record.RDMA {
-		if mac, err := spec.NormalizeMAC(item.MAC); err == nil && mac != "" {
-			out = append(out, mac)
-		}
-	}
-	return out
-}
-
-// localInterfaceIndex is a read-only replica of
-// internal/runner/file_ops.go:37-66. It only reads sysfs; it never probes,
-// brings an interface up or asks for confirmation.
+// localInterfaceIndex is the interface index the interfaceState adapter hands
+// to the shared judgements. The judgement is internal/stateeval/sysfs.go:122
+// (LocalInterfaceIndex); status observes sysfs through sysfsObserver.
 func localInterfaceIndex(root string) (map[string]string, []string, error) {
-	dir := resolveTargetPath(root, "/sys/class/net")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return map[string]string{}, nil, nil
-		}
-		return nil, nil, fmt.Errorf("read %s: %w", dir, err)
-	}
-	ifaceByMAC := map[string]string{}
-	localMACs := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		name := entry.Name()
-		if aggregateInterface(dir, name) {
-			continue
-		}
-		mac, ok := readSysfsInterfaceMAC(dir, name)
-		if !ok || mac == "" {
-			continue
-		}
-		ifaceByMAC[mac] = name
-		localMACs = append(localMACs, mac)
-	}
-	sort.Strings(localMACs)
-	return ifaceByMAC, localMACs, nil
+	return stateeval.LocalInterfaceIndex(sysfsObserver{}, root)
 }
 
-func aggregateInterface(netDir, name string) bool {
-	for _, marker := range []string{"bonding", "bridge", "team"} {
-		if _, err := os.Stat(filepath.Join(netDir, name, marker)); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
+// readSysfsInterfaceMAC is the read the sysfsMACReader adapter hands to the
+// shared judgements. The judgement is internal/stateeval/sysfs.go:86
+// (ReadSysfsInterfaceMAC); netDir is already resolved and is never re-resolved.
 func readSysfsInterfaceMAC(netDir, name string) (string, bool) {
-	permHWAddr := filepath.Join(netDir, name, "bonding_slave", "perm_hwaddr")
-	if data, err := os.ReadFile(permHWAddr); err == nil {
-		if mac, err := spec.NormalizeMAC(strings.TrimSpace(string(data))); err == nil && mac != "" {
-			return mac, true
-		}
-	}
-	for _, filename := range []string{"perm_address", "address"} {
-		data, err := os.ReadFile(filepath.Join(netDir, name, filename))
-		if err != nil {
-			continue
-		}
-		if mac, err := spec.NormalizeMAC(strings.TrimSpace(string(data))); err == nil && mac != "" {
-			return mac, true
-		}
-	}
-	return "", false
+	return stateeval.ReadSysfsInterfaceMAC(sysfsObserver{}, netDir, name)
 }
 
 // ------------------------------------------------------------- utilities ---
 
-func contentDigest(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
+// contentDigest is internal/stateeval/fingerprint.go:16 (ContentDigest), the
+// only digest definition in the repository.
+func contentDigest(data []byte) string { return stateeval.ContentDigest(data) }
 
+// shortDigest is status's own display truncation; nothing in internal/runner
+// defines it.
 func shortDigest(value string) string {
 	if len(value) <= 12 {
 		return value
@@ -450,128 +290,68 @@ func shortDigest(value string) string {
 	return value[:4] + "…" + value[len(value)-4:]
 }
 
-func normalizedSysctlValue(value string) string { return strings.Join(strings.Fields(value), " ") }
+// normalizedSysctlValue / parseSysctlLine / sysctlInterface are the pure sysctl
+// text judgements of internal/stateeval/sysctl.go:11,
+// internal/stateeval/sysctl.go:29 and internal/stateeval/sysctl.go:16.
+func normalizedSysctlValue(value string) string { return stateeval.NormalizedSysctlValue(value) }
 
-func parseSysctlLine(line string) (string, string, bool) {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-		return "", "", false
-	}
-	parts := strings.SplitN(trimmed, "=", 2)
-	if len(parts) != 2 {
-		return "", "", false
-	}
-	key := strings.TrimSpace(parts[0])
-	value := strings.TrimSpace(parts[1])
-	if key == "" {
-		return "", "", false
-	}
-	return key, value, true
-}
+func parseSysctlLine(line string) (string, string, bool) { return stateeval.ParseSysctlLine(line) }
 
-func sysctlInterface(key string) string {
-	parts := strings.Split(key, ".")
-	if len(parts) == 5 && parts[0] == "net" && (parts[1] == "ipv4" || parts[1] == "ipv6") && parts[2] == "conf" {
-		return parts[3]
-	}
-	return ""
-}
+func sysctlInterface(key string) string { return stateeval.SysctlInterface(key) }
 
+// readOptionalTrim is internal/stateeval/bindings_io.go:40
+// (ReadOptionalTrim), observed through the fileContentReader adapter. The path
+// is already resolved by the caller.
 func readOptionalTrim(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
+	return stateeval.ReadOptionalTrim(fileContentReader{}, path)
 }
 
-// ownedNetworkPath replicates internal/runner/network_ownership.go:436-453.
-func ownedNetworkPath(p string) bool {
-	if p != filepath.Clean(p) {
-		return false
-	}
-	dir, base := filepath.Dir(p), filepath.Base(p)
-	switch dir {
-	case netplanDir:
-		return strings.HasPrefix(base, "00-kunlun-") || strings.HasPrefix(base, "10-kunlun-")
-	case networkScriptsDir:
-		return strings.HasPrefix(base, "ifcfg-") || strings.HasPrefix(base, "route-") || strings.HasPrefix(base, "rule-")
-	case localSbinDir:
-		return strings.HasPrefix(base, "kunlun-config_rt_") && strings.HasSuffix(base, ".sh")
-	case routeDir:
-		return strings.HasPrefix(base, "config_rt_") && strings.HasSuffix(base, ".sh")
-	default:
-		return p == nmDispatcherFile
-	}
-}
+// ownedNetworkPath is internal/stateeval/filepaths.go:108 (OwnedNetworkPath).
+func ownedNetworkPath(p string) bool { return stateeval.OwnedNetworkPath(p) }
 
+// interfaceExists is internal/stateeval/sysfs.go:156 (InterfaceExists).
 func (e *env) interfaceExists(iface string) bool {
-	info, err := os.Stat(e.path(filepath.Join("/sys/class/net", iface)))
-	return err == nil && info.IsDir()
+	return stateeval.InterfaceExists(sysfsObserver{}, e.root, iface)
 }
 
+// interfaceMaster is internal/stateeval/topology_probe.go:71 (InterfaceMaster).
 func (e *env) interfaceMaster(name string) string {
-	p, err := os.Readlink(e.path(filepath.Join("/sys/class/net", name, "master")))
-	if err != nil {
-		return ""
-	}
-	return filepath.Base(p)
+	return stateeval.InterfaceMaster(symlinkReader{}, e.root, name)
 }
 
+// readMAC is internal/stateeval/bindings_io.go:54 (ReadMAC); the sysfs read
+// itself is the sysfsMACReader adapter.
 func (e *env) readMAC(iface string) (string, error) {
-	mac, ok := readSysfsInterfaceMAC(e.path("/sys/class/net"), iface)
-	if !ok {
-		return "", fmt.Errorf("read mac for %s", iface)
-	}
-	return mac, nil
+	return stateeval.ReadMAC(sysfsMACReader{}, e.root, iface)
 }
 
-// configureManagementNetwork replicates internal/runner/summary.go:27-29.
+// configureManagementNetwork is internal/stateeval/summary.go:14
+// (ConfigureManagementNetwork).
 func (e *env) configureManagementNetwork() bool {
-	return e.bundle.ConfigureManagementNetwork() && strings.TrimSpace(e.machine.MgmtIP) != ""
+	return stateeval.ConfigureManagementNetwork(e.bundle, e.machine)
 }
 
-// usesIfcfgNetwork / networkBackend replicate internal/runner/platform.go.
-// detectIfcfgNetworkBackend only runs `systemctl is-active --quiet`, which is a
-// read-only query, and exec.LookPath, which executes nothing.
-func (e *env) explicitNetworkBackend() (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(e.bundle.Platform.NetworkBackend)) {
-	case "networkmanager", "network-manager", "nm":
-		return "networkmanager", true
-	case "network", "network-scripts":
-		return "network", true
-	default:
-		return "", false
-	}
-}
-
+// networkBackend / usesIfcfgNetwork / usesNetworkManager / routeScriptPath are
+// internal/stateeval/backend_detect.go:85, internal/stateeval/backend_detect.go:99,
+// internal/stateeval/backend_detect.go:105 and
+// internal/stateeval/backend_detect.go:115. The machine is only ever asked
+// through the backendSystemQuery adapter, whose only commands are
+// `systemctl is-active --quiet <service>` and a PATH lookup.
 func (e *env) networkBackend() string {
-	if backend, ok := e.explicitNetworkBackend(); ok {
-		return backend
-	}
-	switch strings.ToLower(strings.TrimSpace(e.bundle.Platform.NetworkBackend)) {
-	case "auto", "ifcfg":
-		return detectIfcfgNetworkBackend()
-	default:
-		return ""
-	}
+	return stateeval.NetworkBackend(backendSystemQuery{}, e.bundle.Platform.NetworkBackend)
 }
 
 func (e *env) usesIfcfgNetwork() bool {
-	backend := e.networkBackend()
-	return backend == "networkmanager" || backend == "network"
+	return stateeval.UsesIfcfgNetwork(backendSystemQuery{}, e.bundle.Platform.NetworkBackend)
 }
 
-func (e *env) usesNetworkManager() bool { return e.networkBackend() == "networkmanager" }
+func (e *env) usesNetworkManager() bool {
+	return stateeval.UsesNetworkManager(backendSystemQuery{}, e.bundle.Platform.NetworkBackend)
+}
 
 func (e *env) routeScriptPath(iface string) string {
-	name := fmt.Sprintf("config_rt_%s.sh", iface)
-	if e.usesIfcfgNetwork() {
-		return filepath.Join(localSbinDir, "kunlun-"+name)
-	}
-	return filepath.Join(routeDir, name)
+	return stateeval.RouteScriptPath(backendSystemQuery{}, e.bundle.Platform.NetworkBackend, iface)
 }
 
-func ifcfgPath(iface string) string {
-	return filepath.Join(networkScriptsDir, "ifcfg-"+iface)
-}
+// ifcfgPath is internal/stateeval/render.go:10 (IfcfgPath).
+func ifcfgPath(iface string) string { return stateeval.IfcfgPath(iface) }
