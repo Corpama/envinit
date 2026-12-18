@@ -1,14 +1,22 @@
-// Package stateeval holds the single definition of every envinit state path and
+// Package stateeval holds the single definition of every envinit state path,
 // every on-disk record shape that internal/runner writes and internal/status
-// only reads.
+// only reads, and the judgement functions both sides have to agree on.
 //
-// The package deliberately contains constants and type definitions only: no
-// file access, no command execution, no writes. Both internal/runner and
-// internal/status alias these declarations, so a shape or path can no longer
-// drift between "what apply writes" and "what status reads".
+// The package never touches the machine itself: no file access, no command
+// execution, no writes. Anything that has to observe the host takes a
+// stateeval.Reader (see reader.go) or a narrower capability interface declared
+// beside the judgement that needs it, so internal/runner and internal/status
+// each supply their own observation while sharing the decision.
 //
-// Judgement functions are NOT here yet; they move in a later phase of
-// docs/envinit-status-runner-convergence.md.
+// Both packages alias the path and record declarations, so a shape or path can
+// no longer drift between "what apply writes" and "what status reads"; and both
+// call the same judgement functions, so a verdict status reports is the verdict
+// apply would reach.
+//
+// The move is phased. docs/envinit-status-runner-convergence.md records the
+// plan and docs/envinit-status-replica-inventory.md the per-symbol checklist of
+// which judgements have landed here and which still live only in
+// internal/runner.
 package stateeval
 
 // State files and directories under /var/lib/envinit, /run and /run/lock.
