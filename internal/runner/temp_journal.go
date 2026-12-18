@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"envinit/internal/stateeval"
 )
 
 // A temporary artifact has to be created next to the file it will replace:
@@ -118,13 +120,27 @@ func sweepTempArtifacts(root string) {
 // process exists but belongs to another user, which must not be read as "dead":
 // removing another user's temporary artifact would corrupt a live run.
 func processAlive(pid int) bool {
+	return stateeval.ProcessAlive(processSignalProbe{}, pid)
+}
+
+// processSignalProbe probes a pid with signal 0, which never delivers anything
+// to the target. The judgement itself lives in internal/stateeval.
+type processSignalProbe struct{}
+
+var _ stateeval.ProcessProbe = processSignalProbe{}
+
+func (processSignalProbe) SignalZero(pid int) stateeval.ProcessSignalResult {
 	process, err := os.FindProcess(pid)
 	if err != nil {
-		return false
+		return stateeval.ProcessSignalNoHandle
 	}
 	err = process.Signal(syscall.Signal(0))
-	if err == nil {
-		return true
+	switch {
+	case err == nil:
+		return stateeval.ProcessSignalAccepted
+	case errors.Is(err, syscall.EPERM):
+		return stateeval.ProcessSignalPermissionDenied
+	default:
+		return stateeval.ProcessSignalFailed
 	}
-	return errors.Is(err, syscall.EPERM)
 }

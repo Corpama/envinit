@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -573,50 +572,16 @@ func findDirWithFiles(root string, files ...string) (string, error) {
 }
 
 func ensureGrubCmdline(path string, required []string) (bool, string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false, "", fmt.Errorf("read grub config: %w", err)
-	}
-	lines := strings.Split(string(data), "\n")
-	changed := false
-	found := false
-	for idx, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "GRUB_CMDLINE_LINUX=") {
-			continue
-		}
-		found = true
-		value := strings.TrimPrefix(trimmed, "GRUB_CMDLINE_LINUX=")
-		unquoted, err := strconv.Unquote(value)
-		if err != nil {
-			unquoted = strings.Trim(value, `"`)
-		}
-		tokens := strings.Fields(unquoted)
-		filtered := make([]string, 0, len(tokens))
-		for _, token := range tokens {
-			if token == "quiet" {
-				changed = true
-				continue
-			}
-			filtered = append(filtered, token)
-		}
-		for _, token := range required {
-			if !slices.Contains(filtered, token) {
-				filtered = append(filtered, token)
-				changed = true
-			}
-		}
-		lines[idx] = fmt.Sprintf("GRUB_CMDLINE_LINUX=%q", strings.Join(filtered, " "))
-	}
-	if !found {
-		changed = true
-		lines = append(lines, fmt.Sprintf("GRUB_CMDLINE_LINUX=%q", strings.Join(required, " ")))
-	}
-	if !changed {
-		return false, string(data), nil
-	}
-	return true, strings.Join(lines, "\n"), nil
+	return stateeval.EnsureGrubCmdline(grubConfigFileSource{path: path}, required)
 }
+
+// grubConfigFileSource reads the GRUB configuration file the kernel stage was
+// handed. The judgement itself lives in internal/stateeval.
+type grubConfigFileSource struct{ path string }
+
+var _ stateeval.GrubConfigSource = grubConfigFileSource{}
+
+func (g grubConfigFileSource) GrubConfigContent() ([]byte, error) { return os.ReadFile(g.path) }
 
 func ipv4Broadcast(ip string, prefix int) string {
 	parsed := net.ParseIP(ip).To4()

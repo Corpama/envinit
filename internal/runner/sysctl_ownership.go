@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,6 +32,59 @@ func sysctlInterface(key string) string {
 	return stateeval.SysctlInterface(key)
 }
 
+// sysctlGateObserver performs the reads the shared sysctl ownership judgements
+// in internal/stateeval need. It is the only place those judgements observe the
+// machine; the decisions themselves live in stateeval.
+type sysctlGateObserver struct{ app *App }
+
+var (
+	_ stateeval.SysctlConfSource      = sysctlGateObserver{}
+	_ stateeval.SysctlOwnershipSource = sysctlGateObserver{}
+	_ stateeval.SysctlRuntimeSource   = sysctlGateObserver{}
+)
+
+func (o sysctlGateObserver) SysctlConfContent() stateeval.Result {
+	return observeStateFile(o.app.targetPath(stateeval.SysctlConfFile))
+}
+
+func (o sysctlGateObserver) SysctlOwnershipContent() stateeval.Result {
+	return observeStateFile(o.app.targetPath(stateeval.SysctlOwnershipFile))
+}
+
+func (o sysctlGateObserver) SysctlRuntimeValue(key string) stateeval.Result {
+	current, err := o.app.captureCmd("", nil, "sysctl", "-n", key)
+	if err != nil {
+		return stateeval.Result{Outcome: stateeval.OutcomeUnreadable, Err: err}
+	}
+	return stateeval.Result{Outcome: stateeval.OutcomeOK, Data: []byte(current)}
+}
+
+// observeStateFile reads one state file and reports which of the three outcomes
+// the shared judgements distinguish. A file that does not exist is absent, not
+// unreadable: the judgements treat those two very differently.
+func observeStateFile(path string) stateeval.Result {
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		return stateeval.Result{Outcome: stateeval.OutcomeOK, Data: data}
+	case errors.Is(err, os.ErrNotExist):
+		return stateeval.Result{Outcome: stateeval.OutcomeAbsent}
+	default:
+		return stateeval.Result{Outcome: stateeval.OutcomeUnreadable, Err: err}
+	}
+}
+
+// observedSysctlConf replays an observation of /etc/sysctl.conf that the caller
+// already made.
+//
+// prepareOwnedSysctl reads the file before it looks at the unfinished
+// transaction, so a read failure is reported before anything else; the owned
+// edits judgement runs later and must judge that same observation instead of
+// reading the file a second time.
+type observedSysctlConf struct{ result stateeval.Result }
+
+func (o observedSysctlConf) SysctlConfContent() stateeval.Result { return o.result }
+
 func (a *App) sysctlIdentity(key string) string {
 	iface := sysctlInterface(key)
 	if iface == "" {
@@ -55,10 +109,12 @@ func (a *App) prepareOwnedSysctl() error {
 	}
 	raw, _ := json.Marshal(struct{ Values, Identities map[string]string }{desired, identities})
 	digest := contentDigest(raw)
-	existing, err := os.ReadFile(a.targetPath(sysctlFile))
-	if err != nil && !os.IsNotExist(err) {
-		return err
+	observer := sysctlGateObserver{app: a}
+	conf := observer.SysctlConfContent()
+	if conf.Unreadable() {
+		return conf.Err
 	}
+	existing := conf.Data
 	var tx sysctlTransaction
 	if err := a.readSysctlState(sysctlTransactionFile, &tx); err != nil {
 		return err
@@ -73,10 +129,10 @@ func (a *App) prepareOwnedSysctl() error {
 		return a.writeManagedFile(sysctlFile, tx.Content, 0o644)
 	}
 	old := sysctlOwnership{Version: 1, Entries: map[string]ownedSysctl{}}
-	if err := a.readSysctlState(sysctlOwnershipFile, &old); err != nil {
+	if err := stateeval.ReadSysctlOwnership(observer, &old); err != nil {
 		return err
 	}
-	fileLines := strings.Split(strings.ReplaceAll(string(existing), "\r\n", "\n"), "\n")
+	fileLines := stateeval.SysctlConfLines(existing)
 	legacyOwnershipMissing := false
 	if _, statErr := os.Stat(a.targetPath(sysctlOwnershipFile)); os.IsNotExist(statErr) {
 		legacyOwnershipMissing = true
@@ -99,21 +155,16 @@ func (a *App) prepareOwnedSysctl() error {
 			}
 		}
 	}
-	if old.Version != 1 {
-		return fmt.Errorf("unsupported sysctl ownership version %d", old.Version)
+	if err := stateeval.CheckSysctlOwnershipVersion(old); err != nil {
+		return err
 	}
 	next := sysctlOwnership{Version: 1, Entries: map[string]ownedSysctl{}}
 	next.Unowned = map[string]bool{}
 	for key := range old.Unowned {
 		next.Unowned[key] = true
 	}
-	for key, entry := range old.Entries {
-		for _, line := range fileLines {
-			k, v, ok := parseSysctlLine(line)
-			if ok && k == key && normalizedSysctlValue(v) != entry.Value {
-				return fmt.Errorf("owned sysctl %s has external edits", key)
-			}
-		}
+	if err := stateeval.OwnedSysctlExternalEdit(observedSysctlConf{result: conf}, old.Entries); err != nil {
+		return err
 	}
 	for key, value := range desired {
 		entry, exists := old.Entries[key]
@@ -208,44 +259,24 @@ func (a *App) applyOwnedSysctl() error {
 	if err != nil {
 		return err
 	}
-	for key, old := range tx.Old.Entries {
-		next, exists := tx.Next.Entries[key]
-		if exists && next.MAC == old.MAC {
+	observer := sysctlGateObserver{app: a}
+	for key := range tx.Old.Entries {
+		decision := stateeval.RetiredSysctlKey(tx, key, byMAC, observer)
+		switch decision.Action {
+		case stateeval.RetiredSysctlNothing, stateeval.RetiredSysctlRuntimeUnchanged:
 			continue
-		}
-		actualKey := key
-		if iface := sysctlInterface(key); iface != "" {
-			if old.MAC == "" {
-				a.logf("retain unknown original runtime for %s", key)
-				continue
+		case stateeval.RetiredSysctlRetainUnknownOriginal:
+			a.logf("retain unknown original runtime for %s", decision.Key)
+			continue
+		case stateeval.RetiredSysctlOriginalRuntimeUnknown:
+			a.logf("original runtime unknown for %s; persistent entry retired only", decision.ActualKey)
+			continue
+		case stateeval.RetiredSysctlRestoreOriginal:
+			if err := a.setAndVerifySysctl(decision.ActualKey, decision.OriginalRuntime); err != nil {
+				return err
 			}
-			name := byMAC[old.MAC]
-			if name == "" {
-				continue
-			}
-			actualKey = strings.Replace(key, ".conf."+iface+".", ".conf."+name+".", 1)
-		}
-		// A renamed port may now carry another desired RDMA role.
-		if _, wanted := tx.Next.Entries[actualKey]; wanted {
-			continue
-		}
-		if old.OriginalRuntime == "" {
-			a.logf("original runtime unknown for %s; persistent entry retired only", actualKey)
-			continue
-		}
-		current, err := a.captureCmd("", nil, "sysctl", "-n", actualKey)
-		if err != nil {
-			return err
-		}
-		current = normalizedSysctlValue(current)
-		if current == old.OriginalRuntime {
-			continue
-		}
-		if current != old.Value {
-			return fmt.Errorf("retired sysctl %s runtime changed externally", actualKey)
-		}
-		if err := a.setAndVerifySysctl(actualKey, old.OriginalRuntime); err != nil {
-			return err
+		case stateeval.RetiredSysctlAbort:
+			return decision.Err
 		}
 	}
 	keys := make([]string, 0, len(tx.Next.Entries))
