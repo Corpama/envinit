@@ -1076,3 +1076,184 @@ func TestTmpJournalCountsUseTheSharedProcessJudgement(t *testing.T) {
 		}
 	}
 }
+
+// ------------------------------------------- converged topology preflight ----
+
+// topologyPreflightEnv builds an env whose previous topology comes from a
+// recorded transaction and whose sysfs view is written below root: the recorded
+// rdma0 link currently lives on eth9, and with withMaster it is enslaved to
+// bond0.
+func topologyPreflightEnv(t *testing.T, root string, oldBackend string, withMaster bool) *env {
+	t.Helper()
+	writeState(t, root, networkTxFile, `{"version":1,"fingerprint":"fp","phase":"prepared","old":{"version":1,"topology":{"backend":"`+
+		oldBackend+`","links":[`+
+		`{"name":"mgmt0","role":"mgmt","mac":"aa:bb:cc:dd:ee:01"},`+
+		`{"name":"rdma0","role":"rdma","mac":"aa:bb:cc:dd:ee:02"}]}},"writes":{},"retired":{}}`)
+	writeState(t, root, "/sys/class/net/eth9/address", "aa:bb:cc:dd:ee:02\n")
+	if withMaster {
+		if err := os.Symlink("../bond0", filepath.Join(root, "sys", "class", "net", "eth9", "master")); err != nil {
+			t.Fatalf("symlink master: %v", err)
+		}
+	}
+
+	applyNow := true
+	configureMgmt := false
+	return &env{
+		root:        root,
+		offlineRoot: true,
+		bundle: spec.Bundle{
+			Defaults: spec.Defaults{
+				ApplyNetworkImmediately:    &applyNow,
+				ConfigureManagementNetwork: &configureMgmt,
+			},
+			Platform: spec.PlatformConfig{NetworkBackend: "network"},
+		},
+		haveBundle:  true,
+		machine:     spec.MachineConfig{RDMA: []spec.RDMAConfig{{Name: "rdma1", MAC: "aa:bb:cc:dd:ee:03"}}},
+		haveMachine: true,
+		fpNetworkTx: "fp",
+	}
+}
+
+const topologyGateTemplatePrefix = "apply 的报错模板（status 未代入参数）："
+
+// The shared comparison returns on the first gate that fires, so status reports
+// exactly one finding even when a later gate would fire too.
+func TestTopologyPreflightReportsOnlyTheFirstViolation(t *testing.T) {
+	// The same fixture without a backend switch makes the external-master gate
+	// the first one to fire, which proves the fixture does make it fire.
+	withoutSwitch := topologyPreflightEnv(t, t.TempDir(), "network", true)
+	findings, _ := withoutSwitch.approximateTopologyPreflight()
+	if len(findings) != 1 || findings["topology-external-master"] != "interface eth9 has external master bond0" {
+		t.Fatalf("external-master-only findings = %v", findings)
+	}
+
+	// With a backend switch both gates are true of this machine; apply returns
+	// on the first one, and so does status.
+	e := topologyPreflightEnv(t, t.TempDir(), "networkmanager", true)
+	findings, _ = e.approximateTopologyPreflight()
+	if len(findings) != 1 {
+		t.Fatalf("findings = %v, want exactly one", findings)
+	}
+	if got := findings["topology-backend-switch"]; got != "cannot switch network backend while preserving management network" {
+		t.Fatalf("first finding = %q", got)
+	}
+	if _, ok := findings["topology-external-master"]; ok {
+		t.Fatalf("the second gate must not be reported: %v", findings)
+	}
+
+	gates := e.topologyGates()
+	for _, gate := range gates {
+		if gate.ID == "topology-backend-switch" {
+			if gate.Message != "cannot switch network backend while preserving management network" {
+				t.Fatalf("backend-switch message = %q", gate.Message)
+			}
+			continue
+		}
+		if !strings.HasPrefix(gate.Message, topologyGateTemplatePrefix) {
+			t.Fatalf("gate %q must keep apply's bare template, got %q", gate.ID, gate.Message)
+		}
+	}
+}
+
+// Under --root there is no inspected-machine address to read, so the read-only
+// query is refused and the shared comparison aborts. Status must report that it
+// cannot decide instead of finding nothing.
+func TestTopologyPreflightReportsUnknownWhenTheLiveQueryIsRefused(t *testing.T) {
+	e := topologyPreflightEnv(t, t.TempDir(), "network", false)
+
+	findings, note := e.approximateTopologyPreflight()
+	if len(findings) != 0 {
+		t.Fatalf("findings = %v, want none: the comparison aborted", findings)
+	}
+	if !strings.Contains(note, "ip -j -4 address show dev eth9") || !strings.Contains(note, "refusing") {
+		t.Fatalf("note must explain the refused live query, got %q", note)
+	}
+
+	for _, gate := range e.topologyGates() {
+		if !strings.HasPrefix(gate.Message, topologyGateTemplatePrefix) {
+			t.Fatalf("gate %q must not claim a finding, got %q", gate.ID, gate.Message)
+		}
+		if gate.Blocking != BlockingUnknown {
+			t.Fatalf("gate %q blocking = %q, want unknown", gate.ID, gate.Blocking)
+		}
+		if !strings.Contains(gate.ApproximationNote, approximationLabel) {
+			t.Fatalf("gate %q must still carry the approximation label", gate.ID)
+		}
+	}
+}
+
+// A recorded transaction that belongs to another configuration is refused by
+// apply, so status cannot compare against it either.
+func TestTopologyPreflightRefusesATransactionFromAnotherConfiguration(t *testing.T) {
+	root := t.TempDir()
+	e := topologyPreflightEnv(t, root, "network", false)
+	writeState(t, root, networkTxFile, `{"version":1,"fingerprint":"other","phase":"prepared","old":{"version":1,"topology":{"backend":"network","links":[]}},"writes":{},"retired":{}}`)
+
+	findings, note := e.approximateTopologyPreflight()
+	if len(findings) != 0 {
+		t.Fatalf("findings = %v, want none", findings)
+	}
+	if !strings.Contains(note, "unfinished network transaction has a different configuration") {
+		t.Fatalf("note = %q", note)
+	}
+}
+
+func TestApproximationLabelNamesTheActualStateSource(t *testing.T) {
+	if strings.Contains(approximationLabel, "近似，非 apply 的实际判定") {
+		t.Fatalf("the label still claims the comparison itself is a copy: %q", approximationLabel)
+	}
+	for _, want := range []string{"共用", "不探测", "来源不同", "不等于 apply"} {
+		if !strings.Contains(approximationLabel, want) {
+			t.Fatalf("label %q must contain %q", approximationLabel, want)
+		}
+	}
+}
+
+// --------------------------------------------- converged sysctl judgements ---
+
+func TestSysctlOwnershipVersionAcceptsARecordWithoutTheVersionField(t *testing.T) {
+	root := t.TempDir()
+	writeState(t, root, sysctlOwnerFile, `{"entries":{}}`)
+	e, err := newEnv(Options{Root: root}, root, io.Discard)
+	if err != nil {
+		t.Fatalf("newEnv: %v", err)
+	}
+
+	gate := e.gateSysctlOwnershipVersion()
+	if gate.Blocking != BlockingNo {
+		t.Fatalf("blocking = %q, want no: apply decodes into a record seeded with version 1", gate.Blocking)
+	}
+
+	writeState(t, root, sysctlOwnerFile, `{"version":2,"entries":{}}`)
+	gate = e.gateSysctlOwnershipVersion()
+	if gate.Blocking != BlockingYes {
+		t.Fatalf("blocking = %q, want yes", gate.Blocking)
+	}
+	if gate.Message != "unsupported sysctl ownership version 2" {
+		t.Fatalf("message = %q", gate.Message)
+	}
+}
+
+func TestSysctlOwnedEditsTreatsAMissingConfAsEmpty(t *testing.T) {
+	root := t.TempDir()
+	writeState(t, root, sysctlOwnerFile, `{"version":1,"entries":{"net.ipv4.ip_forward":{"value":"1"}}}`)
+	e, err := newEnv(Options{Root: root}, root, io.Discard)
+	if err != nil {
+		t.Fatalf("newEnv: %v", err)
+	}
+
+	gate := e.gateSysctlOwnedEdits()
+	if gate.Blocking != BlockingNo {
+		t.Fatalf("blocking = %q, want no: apply treats a missing configuration as empty", gate.Blocking)
+	}
+
+	writeState(t, root, sysctlConfFile, "net.ipv4.ip_forward = 0\n")
+	gate = e.gateSysctlOwnedEdits()
+	if gate.Blocking != BlockingYes {
+		t.Fatalf("blocking = %q, want yes", gate.Blocking)
+	}
+	if gate.Message != "owned sysctl net.ipv4.ip_forward has external edits" {
+		t.Fatalf("message = %q", gate.Message)
+	}
+}
