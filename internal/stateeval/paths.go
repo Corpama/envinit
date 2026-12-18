@@ -3,10 +3,10 @@
 // only reads, and the judgement functions both sides have to agree on.
 //
 // The package never touches the machine itself: no file access, no command
-// execution, no writes. Anything that has to observe the host takes a
-// stateeval.Reader (see reader.go) or a narrower capability interface declared
-// beside the judgement that needs it, so internal/runner and internal/status
-// each supply their own observation while sharing the decision.
+// execution, no writes. Anything that has to observe the host takes a narrow
+// capability interface declared beside the judgement that needs it, so
+// internal/runner and internal/status each supply their own observation while
+// sharing the decision.
 //
 // Both packages alias the path and record declarations, so a shape or path can
 // no longer drift between "what apply writes" and "what status reads"; and both

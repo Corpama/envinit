@@ -1,8 +1,9 @@
 package stateeval
 
 // This file defines the shared vocabulary for every read a judgement function
-// performs. It contains no implementation: internal/runner and internal/status
-// each supply their own reader, and tests supply a fake.
+// performs. It contains no implementation and no read interface: each
+// judgement declares the narrow capability it needs beside itself, and
+// internal/runner, internal/status and the tests each supply their own.
 //
 // The one rule every implementation must honour: **absent and unreadable are
 // different outcomes and must never be collapsed.** A state file that exists
@@ -60,22 +61,3 @@ func (r Result) Absent() bool { return r.Outcome == OutcomeAbsent }
 
 // Unreadable reports whether the thing exists but could not be read.
 func (r Result) Unreadable() bool { return r.Outcome == OutcomeUnreadable }
-
-// Reader is the set of reads the converged judgement functions need.
-//
-// Every method must be side-effect free: no writes, no deletions, no service
-// actions, no state changes of any kind. A Reader is how a judgement observes
-// the machine, never how it changes it.
-type Reader interface {
-	// ReadFile returns the content of a regular file.
-	ReadFile(path string) Result
-	// ReadDir returns the entry names of a directory, without "." and "..".
-	ReadDir(path string) Result
-	// Stat reports whether a path exists. Data and Names are unused.
-	Stat(path string) Result
-	// ReadLink returns a symlink's target in Data.
-	ReadLink(path string) Result
-	// Run executes a read-only query command and returns its stdout in Data.
-	// Implementations must refuse anything that is not a read-only query.
-	Run(name string, args ...string) Result
-}

@@ -1028,10 +1028,6 @@ func (e *env) detectBootConfigCommand() (string, []string, error) {
 	return command.Command, command.Args, nil
 }
 
-func (e *env) detectGrubOutputPath() (string, error) {
-	return stateeval.DetectGrubOutputPath(bootConfigProbe{env: e}, e.root)
-}
-
 // -------------------------------------------------------------- sysctl ---
 
 func (e *env) readSysctlOwnership() (*sysctlOwnership, readResult) {

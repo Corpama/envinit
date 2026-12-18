@@ -40,12 +40,6 @@ import (
 //     env.path; an interface that says "already-resolved path" is handed the
 //     path verbatim and never re-resolved, because re-resolving would read the
 //     inspected root's path on the live filesystem (or the other way round).
-//
-// stateeval.Reader is deliberately NOT implemented here. Nothing in the
-// repository implements it and nothing consumes it — the converged judgements
-// each take a narrower capability — and status needs none of its methods, so
-// adding an implementor would only create a second, unused way to observe the
-// machine. The omission is a decision, not an oversight.
 
 // Compile-time proof that every adapter satisfies the interface it exists for.
 // A signature drift in internal/stateeval breaks this file instead of failing
@@ -138,10 +132,9 @@ func (sysfsMACReader) InterfaceMAC(netDir string, name string) (string, bool) {
 // delivers anything to the target; it only asks the kernel whether the process
 // exists and whether this process may signal it.
 //
-// status's existing processAlive collapses the four outcomes into a bool, which
-// cannot express the classification the interface requires, so the probe is
-// spelled out here; stateeval.ProcessAlive consumes it and applies the same
-// rule processAlive applies.
+// The probe is spelled out here because a bool cannot express the four-way
+// classification the interface requires; stateeval.ProcessAlive consumes it
+// and applies runner's rule.
 type processSignalProbe struct{}
 
 func (processSignalProbe) SignalZero(pid int) stateeval.ProcessSignalResult {

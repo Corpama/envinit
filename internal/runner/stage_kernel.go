@@ -106,16 +106,3 @@ func (a *App) detectBootConfigCommand() (string, []string, error) {
 	}
 	return command.Command, command.Args, nil
 }
-
-// detectGrubOutputPath resolves the boot configuration file by boot method:
-// UEFI vendor directories first, then the legacy BIOS locations. When none of
-// them exists the stage fails instead of writing to a path nothing reads.
-func (a *App) detectGrubOutputPath() (string, error) {
-	return stateeval.DetectGrubOutputPath(bootConfigProbe{app: a}, a.Root)
-}
-
-// relativeToRoot turns a path below the alternate root back into the absolute
-// path the running system uses.
-func (a *App) relativeToRoot(path string) string {
-	return stateeval.RelativeToRoot(a.Root, path)
-}

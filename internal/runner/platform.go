@@ -42,14 +42,6 @@ func (a *App) explicitNetworkBackend() (string, bool) {
 	return stateeval.ExplicitNetworkBackend(a.Bundle.Platform.NetworkBackend)
 }
 
-func (a *App) detectIfcfgNetworkBackend() string {
-	return stateeval.DetectIfcfgNetworkBackend(liveBackendQuery{})
-}
-
-func serviceActive(service string) bool {
-	return stateeval.ServiceActive(liveBackendQuery{}, service)
-}
-
 func (a *App) ensureExplicitNetworkBackendService() error {
 	backend, explicit := a.explicitNetworkBackend()
 	if !explicit {

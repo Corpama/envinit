@@ -16,7 +16,7 @@ import (
 // which a test replaces with a fake.
 //
 // The semantics are internal/runner's, including the places where it is
-// deliberately coarser than the shared Reader contract:
+// deliberately coarser than the absent/unreadable rule in reader.go:
 //
 //   - A stat failure is not split into "absent" and "unreadable". Every
 //     sysfs judgement here treats a path that cannot be stat'ed exactly like a
