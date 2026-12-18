@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"envinit/internal/stateeval"
 )
 
 // restoreBindingState reuses the NIC mapping an operator confirmed earlier when
@@ -66,46 +68,7 @@ func (a *App) restoreBindingState(fingerprint string) (bool, error) {
 // savedBindingsMatchPlan rejects a saved confirmation whose target names or
 // explicitly planned MACs no longer agree with this run's plan.
 func (a *App) savedBindingsMatchPlan(bindings []interfaceBinding) error {
-	planMACs := map[string]string{}
-	for idx, name := range a.Machine.MgmtIfaces {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if idx < len(a.Machine.MgmtMACs) {
-			planMACs["mgmt/"+name] = strings.ToLower(strings.TrimSpace(a.Machine.MgmtMACs[idx]))
-		} else {
-			planMACs["mgmt/"+name] = ""
-		}
-	}
-	for _, item := range a.Machine.RDMA {
-		name := strings.TrimSpace(item.Name)
-		if name == "" {
-			continue
-		}
-		planMACs["rdma/"+name] = strings.ToLower(strings.TrimSpace(item.MAC))
-	}
-	seen := map[string]bool{}
-	for _, binding := range bindings {
-		key := binding.Kind + "/" + strings.TrimSpace(binding.Name)
-		plannedMAC, ok := planMACs[key]
-		if !ok {
-			return fmt.Errorf("saved target %s is not part of the current plan", key)
-		}
-		if seen[key] {
-			return fmt.Errorf("saved target %s appears twice", key)
-		}
-		seen[key] = true
-		if plannedMAC != "" && !strings.EqualFold(plannedMAC, binding.MAC) {
-			return fmt.Errorf("saved target %s is bound to %s but the plan requires %s", key, binding.MAC, plannedMAC)
-		}
-	}
-	for key := range planMACs {
-		if !seen[key] {
-			return fmt.Errorf("saved confirmation does not cover planned target %s", key)
-		}
-	}
-	return nil
+	return stateeval.SavedBindingsMatchPlan(a.Machine, bindings)
 }
 
 func (a *App) saveBindingState(fingerprint string, bindings []interfaceBinding) error {

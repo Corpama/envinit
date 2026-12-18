@@ -12,11 +12,11 @@ import (
 	"strings"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 func networkProfileUUID(name string) string {
-	h := contentDigest([]byte("envinit/network/" + name))
-	return h[:8] + "-" + h[8:12] + "-5" + h[13:16] + "-a" + h[17:20] + "-" + h[20:32]
+	return stateeval.NetworkProfileUUID(name)
 }
 
 func (a *App) desiredNetworkTopology(bindings []interfaceBinding) networkTopology {
@@ -72,12 +72,7 @@ func (a *App) desiredNetworkTopology(bindings []interfaceBinding) networkTopolog
 }
 
 func topologyLink(t networkTopology, name string) (ownedNetworkLink, bool) {
-	for _, link := range t.Links {
-		if link.Name == name {
-			return link, true
-		}
-	}
-	return ownedNetworkLink{}, false
+	return stateeval.TopologyLink(t, name)
 }
 
 func (a *App) actualOwnedLink(link ownedNetworkLink) (string, error) {
@@ -132,12 +127,7 @@ func (a *App) interfaceAddresses(name string) ([]string, error) {
 }
 
 func containsString(items []string, value string) bool {
-	for _, item := range items {
-		if item == value {
-			return true
-		}
-	}
-	return false
+	return stateeval.ContainsString(items, value)
 }
 
 // Validate every destructive transition before taking down any interface.

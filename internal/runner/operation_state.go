@@ -13,36 +13,31 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"envinit/internal/stateeval"
 )
 
 // Recorded statuses. Older state files used verified/unverified/unknown; they
 // are mapped onto success/failed at read time, so no migration is required.
+// The values themselves live in internal/stateeval, which owns the decision.
 const (
-	operationStatusRunning = "running"
-	operationStatusSuccess = "success"
-	operationStatusFailed  = "failed"
+	operationStatusRunning = stateeval.OperationStatusRunning
+	operationStatusSuccess = stateeval.OperationStatusSuccess
+	operationStatusFailed  = stateeval.OperationStatusFailed
 
-	operationOutcomeSuccess     = "success"
-	operationOutcomeFailed      = "failed"
-	operationOutcomeInterrupted = "interrupted"
-	operationOutcomeUnknown     = "unknown"
+	operationOutcomeSuccess     = stateeval.OperationOutcomeSuccess
+	operationOutcomeFailed      = stateeval.OperationOutcomeFailed
+	operationOutcomeInterrupted = stateeval.OperationOutcomeInterrupted
+	operationOutcomeUnknown     = stateeval.OperationOutcomeUnknown
 )
 
 // operationOutcome normalizes legacy and current statuses onto the three
 // decisions the runner cares about: it succeeded, it failed, or it was
 // interrupted. It is a package function because operationState is an alias of
-// stateeval.OperationState, so no method can be declared on it here.
+// stateeval.OperationState, so no method can be declared on it here; the
+// decision itself is stateeval.OperationOutcome.
 func operationOutcome(s operationState) string {
-	switch strings.TrimSpace(s.Status) {
-	case operationStatusSuccess, "verified", "unverified":
-		return operationOutcomeSuccess
-	case operationStatusFailed, "unknown":
-		return operationOutcomeFailed
-	case operationStatusRunning:
-		return operationOutcomeInterrupted
-	default:
-		return operationOutcomeUnknown
-	}
+	return stateeval.OperationOutcome(s.Status)
 }
 
 type recordedOperation struct {

@@ -1,8 +1,6 @@
 package runner
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 const applyProgressVersion = 1
@@ -214,27 +212,18 @@ func (a *App) newApplyProgress(fingerprint string) applyProgress {
 	}
 }
 
-func (a *App) applyConfigurationFingerprint() (string, error) {
-	var source any = a.Machine
+// fingerprintSource is the record the configuration fingerprint is taken over.
+// It is the matched inventory record whenever one exists: a runtime rename
+// performed by an earlier stage must not invalidate finished work.
+func (a *App) fingerprintSource() any {
 	if a.hasApplySourceRecord {
-		source = a.applySourceRecord
+		return a.applySourceRecord
 	}
-	applyBundle := a.Bundle
-	applyBundle.Check = spec.CheckConfig{}
-	// Timeouts and completion checks decide how a stage runs, not what it has to
-	// reach. Changing them must not invalidate finished work.
-	applyBundle.ApplyTimeouts = spec.ApplyTimeouts{}
-	applyBundle.StageChecks = nil
-	payload := struct {
-		Bundle any `json:"bundle"`
-		Source any `json:"inventory_record"`
-	}{Bundle: applyBundle, Source: source}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("encode resolved apply configuration: %w", err)
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	return a.Machine
+}
+
+func (a *App) applyConfigurationFingerprint() (string, error) {
+	return stateeval.ApplyConfigurationFingerprint(a.Bundle, a.fingerprintSource())
 }
 
 func (a *App) applyProgressNow() time.Time {

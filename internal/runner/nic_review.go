@@ -12,6 +12,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"envinit/internal/stateeval"
 )
 
 type nicBindingReview struct {
@@ -784,18 +786,7 @@ func reviewDeviceIndex(devices []netDevice, binding interfaceBinding) int {
 }
 
 func validateReviewBindings(bindings []interfaceBinding) error {
-	seen := map[string]string{}
-	for idx, binding := range bindings {
-		if strings.TrimSpace(binding.MAC) == "" {
-			return fmt.Errorf("%s %s has no selected NIC", bindingSlotLabel(bindings, idx), binding.Name)
-		}
-		key := strings.ToLower(strings.TrimSpace(binding.MAC))
-		if other := seen[key]; other != "" {
-			return fmt.Errorf("%s %s uses the same physical NIC as %s", bindingSlotLabel(bindings, idx), binding.Name, other)
-		}
-		seen[key] = bindingSlotLabel(bindings, idx) + " " + binding.Name
-	}
-	return nil
+	return stateeval.ValidateReviewBindings(bindings)
 }
 
 func deviceForBinding(devices []netDevice, binding interfaceBinding) *netDevice {
@@ -807,19 +798,7 @@ func deviceForBinding(devices []netDevice, binding interfaceBinding) *netDevice 
 }
 
 func bindingSlotLabel(bindings []interfaceBinding, target int) string {
-	if target < 0 || target >= len(bindings) {
-		return "-"
-	}
-	count := 0
-	for idx := 0; idx <= target; idx++ {
-		if bindings[idx].Kind == bindings[target].Kind {
-			count++
-		}
-	}
-	if bindings[target].Kind == "mgmt" && strings.TrimSpace(bindings[target].GroupName) != "" {
-		return fmt.Sprintf("%s/m%d", bindings[target].GroupName, count)
-	}
-	return fmt.Sprintf("%s%d", bindings[target].Kind, count)
+	return stateeval.BindingSlotLabel(bindings, target)
 }
 
 func valueOrDash(value string) string {
