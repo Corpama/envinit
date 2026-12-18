@@ -16,22 +16,7 @@ import (
 	"envinit/internal/spec"
 )
 
-const (
-	applyProgressFile    = "/var/lib/envinit/apply-progress.json"
-	applyProgressVersion = 1
-)
-
-type applyProgress struct {
-	Version             int      `json:"version"`
-	HostID              string   `json:"host_id"`
-	ConfigurationSHA256 string   `json:"configuration_sha256"`
-	ResolvedNICs        []string `json:"resolved_nics,omitempty"`
-	CompletedStages     []string `json:"completed_stages"`
-	CurrentStage        string   `json:"current_stage,omitempty"`
-	Status              string   `json:"status,omitempty"`
-	LastError           string   `json:"last_error,omitempty"`
-	UpdatedAt           string   `json:"updated_at"`
-}
+const applyProgressVersion = 1
 
 func (a *App) runStagesWithProgress() error {
 	fingerprint, err := a.applyConfigurationFingerprint()
@@ -297,7 +282,7 @@ func (a *App) fingerprintNICs() []string {
 
 // savedBindings reads the persisted confirmation without adopting it.
 func (a *App) savedBindings() []interfaceBinding {
-	raw, err := os.ReadFile(a.targetPath("/var/lib/envinit/nic-bindings.json"))
+	raw, err := os.ReadFile(a.targetPath(nicBindingsFile))
 	if err != nil {
 		return nil
 	}

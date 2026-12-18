@@ -15,13 +15,6 @@ import (
 
 var requiredKernelCmdline = []string{"rw", "biosdevname=0", "iommu=pt", "mitigations=off", "nokaslr"}
 
-const kernelBuildStateFile = "/var/lib/envinit/kernel-boot-config.json"
-
-type kernelBuildState struct {
-	Version     int    `json:"version"`
-	Fingerprint string `json:"fingerprint"`
-}
-
 func (a *App) runKernelStage() error {
 	systemPath := a.targetPath(grubFile)
 	changed, content, err := ensureGrubCmdline(systemPath, requiredKernelCmdline)

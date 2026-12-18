@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"envinit/internal/stateeval"
 )
 
 // itemBuilder accumulates one item's observation.
@@ -142,18 +144,6 @@ func (e *env) itemRoutesLock() Item { return e.lockItem("envinit-routes.lock", r
 
 // --------------------------------------------------------------- progress ---
 
-type applyProgress struct {
-	Version             int      `json:"version"`
-	HostID              string   `json:"host_id"`
-	ConfigurationSHA256 string   `json:"configuration_sha256"`
-	ResolvedNICs        []string `json:"resolved_nics,omitempty"`
-	CompletedStages     []string `json:"completed_stages"`
-	CurrentStage        string   `json:"current_stage,omitempty"`
-	Status              string   `json:"status,omitempty"`
-	LastError           string   `json:"last_error,omitempty"`
-	UpdatedAt           string   `json:"updated_at"`
-}
-
 func (e *env) itemProgress() Item {
 	b := newItem("progress", applyProgressFile, "file")
 	r := e.readFile(applyProgressFile)
@@ -228,18 +218,6 @@ func (e *env) itemProgress() Item {
 }
 
 // ------------------------------------------------------------- operations ---
-
-type operationState struct {
-	Version        int             `json:"version"`
-	ID             string          `json:"id"`
-	Fingerprint    string          `json:"fingerprint"`
-	Input          json.RawMessage `json:"input,omitempty"`
-	Status         string          `json:"status"`
-	UpdatedAt      time.Time       `json:"updated_at"`
-	Error          string          `json:"error,omitempty"`
-	Attempts       int             `json:"attempts,omitempty"`
-	FirstSuccessAt *time.Time      `json:"first_success_at,omitempty"`
-}
 
 func operationOutcome(status string) string {
 	switch strings.TrimSpace(status) {
@@ -340,64 +318,6 @@ func (e *env) itemOperations() Item {
 }
 
 // ----------------------------------------------------- network transaction ---
-
-type ownedRouteObject struct {
-	Device    string `json:"device"`
-	IP        string `json:"ip"`
-	Gateway   string `json:"gateway"`
-	RouteCIDR string `json:"route_cidr"`
-	Table     int    `json:"table"`
-	Priority  int    `json:"priority"`
-}
-
-type ownedNetworkLink struct {
-	Name     string `json:"name"`
-	Role     string `json:"role"`
-	MAC      string `json:"mac,omitempty"`
-	Master   string `json:"master,omitempty"`
-	Bond     bool   `json:"bond,omitempty"`
-	BondMode string `json:"bond_mode,omitempty"`
-	Address  string `json:"address,omitempty"`
-	Gateway  string `json:"gateway,omitempty"`
-	MTU      int    `json:"mtu,omitempty"`
-	UUID     string `json:"uuid,omitempty"`
-}
-
-type networkTopology struct {
-	Backend string             `json:"backend"`
-	Links   []ownedNetworkLink `json:"links,omitempty"`
-}
-
-type networkManifest struct {
-	Version  int                         `json:"version"`
-	Files    map[string]string           `json:"files"`
-	Roles    map[string]string           `json:"roles"`
-	Runtime  map[string]ownedRouteObject `json:"runtime,omitempty"`
-	Topology networkTopology             `json:"topology,omitempty"`
-}
-
-type networkAction struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Target string `json:"target"`
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
-}
-
-type networkTransaction struct {
-	Version      int               `json:"version"`
-	Fingerprint  string            `json:"fingerprint"`
-	Phase        string            `json:"phase"`
-	Old          networkManifest   `json:"old"`
-	Next         *networkManifest  `json:"next,omitempty"`
-	Writes       map[string]string `json:"writes"`
-	Retired      map[string]bool   `json:"retired"`
-	Adopted      map[string]string `json:"adopted,omitempty"`
-	Topology     networkTopology   `json:"topology"`
-	PlannedFiles map[string]string `json:"planned_files,omitempty"`
-	RestoreFiles map[string]string `json:"restore_files,omitempty"`
-	Actions      []networkAction   `json:"actions,omitempty"`
-}
 
 func (e *env) readNetworkTransaction() (*networkTransaction, readResult) {
 	r := e.readFile(networkTxFile)
@@ -730,15 +650,6 @@ func ifcfgRulePath(iface string) string {
 
 // ------------------------------------------------------ network deferred ---
 
-type deferredNetworkRecord struct {
-	Version     int                         `json:"version"`
-	Fingerprint string                      `json:"fingerprint"`
-	CompletedAt time.Time                   `json:"completed_at"`
-	Files       map[string]string           `json:"files"`
-	Roles       map[string]string           `json:"roles"`
-	Runtime     map[string]ownedRouteObject `json:"runtime,omitempty"`
-}
-
 func (e *env) itemNetworkDeferred() Item {
 	b := newItem("network-deferred", networkDeferred, "file")
 	b.item.Fingerprint = ItemFingerprint{
@@ -788,13 +699,6 @@ func (e *env) itemNetworkDeferred() Item {
 }
 
 // ------------------------------------------------- restore todo / sentinel ---
-
-type networkRestoreTodo struct {
-	Version   int       `json:"version"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Reason    string    `json:"reason"`
-	Pending   []string  `json:"pending"`
-}
 
 func (e *env) readRestoreTodo() (*networkRestoreTodo, readResult) {
 	r := e.readFile(networkRestoreTodoPath)
@@ -878,13 +782,6 @@ func (e *env) itemNetworkSentinel() Item {
 
 // ------------------------------------------------------------------ probe ---
 
-type probeRecovery struct {
-	Version     int    `json:"version"`
-	Interface   string `json:"interface"`
-	MAC         string `json:"mac"`
-	RestoreDown bool   `json:"restore_down"`
-}
-
 func (e *env) itemProbe() Item {
 	b := newItem("probe", probeRecoveryFile, "file")
 	b.item.Fingerprint = ItemFingerprint{Match: MatchNA, Note: "this record carries no configuration fingerprint"}
@@ -945,19 +842,6 @@ func (e *env) itemProbe() Item {
 }
 
 // --------------------------------------------------------------- bindings ---
-
-type interfaceBinding struct {
-	Kind      string
-	Name      string
-	GroupName string
-	MAC       string
-}
-
-type bindingState struct {
-	Version     int                `json:"version"`
-	Fingerprint string             `json:"configuration_sha256"`
-	Bindings    []interfaceBinding `json:"bindings"`
-}
 
 func bindingSlotLabel(bindings []interfaceBinding, target int) string {
 	if target < 0 || target >= len(bindings) {
@@ -1101,11 +985,6 @@ func (e *env) itemBindings() Item {
 }
 
 // ------------------------------------------------------------ kernel boot ---
-
-type kernelBuildState struct {
-	Version     int    `json:"version"`
-	Fingerprint string `json:"fingerprint"`
-}
 
 // ensureGrubCmdline replicates internal/runner/render_config.go:587-631. It
 // only reads; the returned content is discarded.
@@ -1317,29 +1196,6 @@ func (e *env) relativeToRoot(path string) string {
 
 // -------------------------------------------------------------- sysctl ---
 
-type ownedSysctl struct {
-	Value           string   `json:"value"`
-	OriginalLines   []string `json:"original_lines,omitempty"`
-	OriginalRuntime string   `json:"original_runtime,omitempty"`
-	MAC             string   `json:"mac,omitempty"`
-	LegacyInferred  bool     `json:"legacy_inferred,omitempty"`
-}
-
-type sysctlOwnership struct {
-	Version int                    `json:"version"`
-	Entries map[string]ownedSysctl `json:"entries"`
-	Unowned map[string]bool        `json:"unowned,omitempty"`
-}
-
-type sysctlTransaction struct {
-	Version       int             `json:"version"`
-	DesiredDigest string          `json:"desired_digest"`
-	Before        string          `json:"before"`
-	Content       string          `json:"content"`
-	Old           sysctlOwnership `json:"old"`
-	Next          sysctlOwnership `json:"next"`
-}
-
 func (e *env) readSysctlOwnership() (*sysctlOwnership, readResult) {
 	r := e.readFile(sysctlOwnerFile)
 	if !r.present || !r.readable {
@@ -1477,19 +1333,6 @@ func (e *env) itemPostBoot() Item {
 
 // ------------------------------------------------------------------- mst ---
 
-type mstDevice struct {
-	Path string `json:"mst"`
-	PCI  string `json:"pci,omitempty"`
-	Net  string `json:"net,omitempty"`
-}
-
-type mstSelection struct {
-	SchemaVersion  int         `json:"schema_version,omitempty"`
-	RDMAInterfaces []string    `json:"rdma_interfaces,omitempty"`
-	RDMAMACs       []string    `json:"rdma_macs,omitempty"`
-	Devices        []mstDevice `json:"mlxconfig_devices"`
-}
-
 func (e *env) itemMST() Item {
 	b := newItem("mst", mstSelectionFile, "file")
 	b.item.Fingerprint = ItemFingerprint{Match: MatchNA, Note: "this record carries no configuration fingerprint"}
@@ -1620,21 +1463,6 @@ func (e *env) rollbackSeconds() int {
 	return e.bundle.Defaults.EffectiveNetworkRollbackSeconds()
 }
 
-type rollbackFile struct {
-	Path    string `json:"path"`
-	Existed bool   `json:"existed"`
-}
-
-type networkRollbackSnapshot struct {
-	Version   int                `json:"version"`
-	CreatedAt time.Time          `json:"created_at"`
-	Backend   string             `json:"backend"`
-	Deadline  int                `json:"deadline_seconds"`
-	Files     []rollbackFile     `json:"files"`
-	Links     []ownedNetworkLink `json:"links"`
-	Routes    []ownedRouteObject `json:"routes"`
-}
-
 func (e *env) itemRollbackSnapshot() Item {
 	b := newItem("rollback-snapshot", rollbackDir, "dir")
 	b.item.Fingerprint = ItemFingerprint{Match: MatchNA, Note: "this snapshot carries no configuration fingerprint"}
@@ -1652,7 +1480,7 @@ func (e *env) itemRollbackSnapshot() Item {
 	b.item.Exists = true
 	b.item.Readable = info.IsDir()
 	b.item.Summary["is_dir"] = info.IsDir()
-	b.item.Summary["rollback_script"] = e.pathExists(filepath.Join(rollbackDir, "rollback.sh"))
+	b.item.Summary["rollback_script"] = e.pathExists(filepath.Join(rollbackDir, stateeval.NetworkRollbackScriptName))
 	b.item.Summary["files_dir"] = e.pathExists(filepath.Join(rollbackDir, "files"))
 
 	r := e.readFile(rollbackSnapshot)
@@ -1717,9 +1545,7 @@ func (e *env) itemNetworkWorker() Item {
 	resultRead := e.readFile(workerResultFile)
 	b.item.Summary["result_present"] = resultRead.present
 	if resultRead.present && resultRead.readable {
-		var output struct {
-			Error string `json:"error,omitempty"`
-		}
+		var output networkWorkerOutput
 		if err := json.Unmarshal(resultRead.data, &output); err != nil {
 			// apply returns the raw JSON error here, with no wrapper.
 			b.blocker("network-worker-result-parse", "internal/runner/network_worker.go:118-121", err.Error())

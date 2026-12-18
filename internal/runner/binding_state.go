@@ -8,17 +8,11 @@ import (
 	"strings"
 )
 
-type bindingState struct {
-	Version     int                `json:"version"`
-	Fingerprint string             `json:"configuration_sha256"`
-	Bindings    []interfaceBinding `json:"bindings"`
-}
-
 // restoreBindingState reuses the NIC mapping an operator confirmed earlier when
 // it still matches the current plan. It reports whether the saved confirmation
 // was adopted; when it was not, the caller must run the review again.
 func (a *App) restoreBindingState(fingerprint string) (bool, error) {
-	raw, err := os.ReadFile(a.targetPath("/var/lib/envinit/nic-bindings.json"))
+	raw, err := os.ReadFile(a.targetPath(nicBindingsFile))
 	if os.IsNotExist(err) {
 		return false, nil
 	}
@@ -118,7 +112,7 @@ func (a *App) saveBindingState(fingerprint string, bindings []interfaceBinding) 
 	if a.DryRun {
 		return nil
 	}
-	p := a.targetPath("/var/lib/envinit/nic-bindings.json")
+	p := a.targetPath(nicBindingsFile)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}

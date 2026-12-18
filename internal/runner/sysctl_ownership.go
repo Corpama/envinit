@@ -9,32 +9,6 @@ import (
 	"strings"
 )
 
-const sysctlOwnershipFile = "/var/lib/envinit/sysctl-ownership.json"
-const sysctlTransactionFile = "/var/lib/envinit/sysctl-transaction.json"
-
-type ownedSysctl struct {
-	Value           string   `json:"value"`
-	OriginalLines   []string `json:"original_lines,omitempty"`
-	OriginalRuntime string   `json:"original_runtime,omitempty"`
-	MAC             string   `json:"mac,omitempty"`
-	LegacyInferred  bool     `json:"legacy_inferred,omitempty"`
-}
-
-type sysctlOwnership struct {
-	Version int                    `json:"version"`
-	Entries map[string]ownedSysctl `json:"entries"`
-	Unowned map[string]bool        `json:"unowned,omitempty"`
-}
-
-type sysctlTransaction struct {
-	Version       int             `json:"version"`
-	DesiredDigest string          `json:"desired_digest"`
-	Before        string          `json:"before"`
-	Content       string          `json:"content"`
-	Old           sysctlOwnership `json:"old"`
-	Next          sysctlOwnership `json:"next"`
-}
-
 func normalizedSysctlValue(value string) string { return strings.Join(strings.Fields(value), " ") }
 
 func (a *App) readSysctlState(path string, value any) error {

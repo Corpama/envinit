@@ -14,23 +14,6 @@ import (
 	"envinit/internal/spec"
 )
 
-type interfaceBinding struct {
-	Kind          string
-	Name          string
-	GroupName     string
-	MAC           string
-	CurrentName   string
-	Address       string
-	Gateway       string
-	GatewaySource string
-	Table         int
-	NeedsReview   bool
-	Reason        string
-	Confidence    string
-	ProbeDetails  []string
-	ProbeWarning  string
-}
-
 type pendingInterfaceRename struct {
 	current string
 	target  string

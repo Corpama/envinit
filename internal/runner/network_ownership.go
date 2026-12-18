@@ -13,23 +13,6 @@ import (
 	"envinit/internal/spec"
 )
 
-type networkManifest struct {
-	Version  int                         `json:"version"`
-	Files    map[string]string           `json:"files"`
-	Roles    map[string]string           `json:"roles"`
-	Runtime  map[string]ownedRouteObject `json:"runtime,omitempty"`
-	Topology networkTopology             `json:"topology,omitempty"`
-}
-
-type ownedRouteObject struct {
-	Device    string `json:"device"`
-	IP        string `json:"ip"`
-	Gateway   string `json:"gateway"`
-	RouteCIDR string `json:"route_cidr"`
-	Table     int    `json:"table"`
-	Priority  int    `json:"priority"`
-}
-
 // Retire only files whose exact content is still the version written by us.
 // The manifest is committed after all desired files exist; an interrupted run
 // can safely repeat retirement because already-retired paths may be absent.
@@ -37,7 +20,7 @@ func (a *App) reconcileNetworkFiles() error {
 	if a.DryRun {
 		return nil
 	}
-	manifestPath := a.targetPath("/var/lib/envinit/network-files.json")
+	manifestPath := a.targetPath(networkManifestFile)
 	old := networkManifest{}
 	if raw, err := os.ReadFile(manifestPath); err == nil {
 		if err := json.Unmarshal(raw, &old); err != nil {

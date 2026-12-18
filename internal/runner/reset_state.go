@@ -60,7 +60,7 @@ func defaultResetStateEnv() resetStateEnv {
 	return resetStateEnv{
 		root:         "/",
 		geteuid:      os.Geteuid,
-		lockPath:     "/var/lib/envinit/apply.lock",
+		lockPath:     applyLockFile,
 		acquireLock:  acquireExecutionLock,
 		describeLock: describeLockHolder,
 		workerAlive:  networkWorkerUnitAlive,

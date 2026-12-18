@@ -14,24 +14,6 @@ import (
 	"envinit/internal/spec"
 )
 
-type networkTopology struct {
-	Backend string             `json:"backend"`
-	Links   []ownedNetworkLink `json:"links,omitempty"`
-}
-
-type ownedNetworkLink struct {
-	Name     string `json:"name"`
-	Role     string `json:"role"`
-	MAC      string `json:"mac,omitempty"`
-	Master   string `json:"master,omitempty"`
-	Bond     bool   `json:"bond,omitempty"`
-	BondMode string `json:"bond_mode,omitempty"`
-	Address  string `json:"address,omitempty"`
-	Gateway  string `json:"gateway,omitempty"`
-	MTU      int    `json:"mtu,omitempty"`
-	UUID     string `json:"uuid,omitempty"`
-}
-
 func networkProfileUUID(name string) string {
 	h := contentDigest([]byte("envinit/network/" + name))
 	return h[:8] + "-" + h[8:12] + "-5" + h[13:16] + "-a" + h[17:20] + "-" + h[20:32]
@@ -295,7 +277,7 @@ func (a *App) retireNetworkTopology(next networkTopology) error {
 	if err := a.preflightNetworkTopology(next); err != nil {
 		return err
 	}
-	unlock, err := acquireExecutionLock(a.targetPath("/run/lock/envinit-routes.lock"))
+	unlock, err := acquireExecutionLock(a.targetPath(routesLockFile))
 	if err != nil {
 		return err
 	}
@@ -589,7 +571,7 @@ func (a *App) cleanupRetiredNetworkObjects() error {
 	if tx == nil || a.DryRun || !a.Bundle.ApplyNetworkImmediately() {
 		return nil
 	}
-	unlock, err := acquireExecutionLock(a.targetPath("/run/lock/envinit-routes.lock"))
+	unlock, err := acquireExecutionLock(a.targetPath(routesLockFile))
 	if err != nil {
 		return err
 	}

@@ -12,7 +12,7 @@ import (
 // Import only the old generated schema, backed by exact manifest digests and
 // saved physical bindings. Arbitrary system configuration is never adopted.
 func (a *App) migrateLegacyNetworkTopology(tx *networkTransaction) error {
-	data, err := os.ReadFile(a.targetPath("/var/lib/envinit/nic-bindings.json"))
+	data, err := os.ReadFile(a.targetPath(nicBindingsFile))
 	if err != nil {
 		return fmt.Errorf("legacy ownership migration requires saved physical bindings: %w", err)
 	}

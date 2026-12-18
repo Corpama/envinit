@@ -11,13 +11,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type executionLockHolder struct {
-	PID       int       `json:"pid"`
-	StartedAt time.Time `json:"started_at"`
-	Version   string    `json:"version,omitempty"`
-	Stage     string    `json:"stage,omitempty"`
-}
-
 // The descriptor owns the lock; a crash releases it without deleting the inode.
 func acquireExecutionLock(path string) (func(), error) {
 	return acquireExecutionLockWithHolder(path, executionLockHolder{})

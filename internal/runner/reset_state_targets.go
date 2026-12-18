@@ -36,18 +36,7 @@ type resetStateTarget struct {
 	warnings func(r *resetStateRun) []string
 }
 
-// resetStateProbeRecord mirrors the on-disk rdma-probe.json shape. It is
-// declared here because probeRecovery lives in a linux-only file.
-type resetStateProbeRecord struct {
-	Version     int    `json:"version"`
-	Interface   string `json:"interface"`
-	MAC         string `json:"mac"`
-	RestoreDown bool   `json:"restore_down"`
-}
-
 const (
-	resetStateBindingsFile   = "/var/lib/envinit/nic-bindings.json"
-	resetStatePostBootFile   = "/var/lib/envinit/post-boot-physical.sha256"
 	resetStateDangerPrefix   = "DANGER:"
 	resetStateAttentionLabel = "ATTENTION - IRREVERSIBLE:"
 )
@@ -283,7 +272,7 @@ func resetStateProbeTarget() resetStateTarget {
 		paths: []string{probeRecoveryFile},
 		plan: func(r *resetStateRun) resetStateSummary {
 			s := resetStateSummary{}
-			var record resetStateProbeRecord
+			var record probeRecovery
 			present, note := r.readJSON(probeRecoveryFile, &record)
 			s.present = present
 			s.line("%s", r.pathLine(probeRecoveryFile))

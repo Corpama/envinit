@@ -20,52 +20,11 @@ import (
 	"envinit/internal/spec"
 )
 
-// State paths, kept identical to internal/runner. They are duplicated here on
-// purpose: this package must not import runner's unexported constants, and the
-// write scope for this task forbids editing internal/runner.
-const (
-	applyLockFile          = "/var/lib/envinit/apply.lock"
-	routesLockFile         = "/run/lock/envinit-routes.lock"
-	applyProgressFile      = "/var/lib/envinit/apply-progress.json"
-	operationsDir          = "/var/lib/envinit/operations"
-	networkTxFile          = "/var/lib/envinit/network-transaction.json"
-	networkManifestPath    = "/var/lib/envinit/network-files.json"
-	networkDeferred        = "/var/lib/envinit/network-deferred.json"
-	networkRestoreTodoPath = "/var/lib/envinit/network-restore-todo.json"
-	networkSentinel        = "/run/envinit-network-changing"
-	probeRecoveryFile      = "/var/lib/envinit/rdma-probe.json"
-	nicBindingsFile        = "/var/lib/envinit/nic-bindings.json"
-	kernelBootFile         = "/var/lib/envinit/kernel-boot-config.json"
-	sysctlTxFile           = "/var/lib/envinit/sysctl-transaction.json"
-	sysctlOwnerFile        = "/var/lib/envinit/sysctl-ownership.json"
-	postBootFile           = "/var/lib/envinit/post-boot-physical.sha256"
-	mstSelectionFile       = "/var/lib/envinit/mst-devices.json"
-	selectedIfacesFile     = "/var/lib/envinit/selected_interfaces"
-	legacySelectedFile     = "/etc/rdma/rdma_conf/selected_interfaces"
-	rollbackDir            = "/var/lib/envinit/network-rollback"
-	rollbackSnapshot       = "/var/lib/envinit/network-rollback/snapshot.json"
-	rollbackScript         = "/var/lib/envinit/network-rollback/rollback.sh"
-	workerRequestFile      = "/var/lib/envinit/network-worker.json"
-	workerResultFile       = "/var/lib/envinit/network-worker-result.json"
-	workerLogFile          = "/var/lib/envinit/network-worker.log"
-	tempJournalFile        = "/var/lib/envinit/tmp-journal"
+// State paths and record shapes are declared in stateeval.go as aliases of
+// internal/stateeval, the single definition shared with internal/runner.
 
-	sysctlConfFile = "/etc/sysctl.conf"
-	grubConfigFile = "/etc/default/grub"
-
-	rollbackTimerUnit  = "envinit-network-rollback.timer"
-	rollbackService    = "envinit-network-rollback.service"
-	networkWorkerUnit  = "envinit-network-apply"
-	netplanDir         = "/etc/netplan"
-	networkScriptsDir  = "/etc/sysconfig/network-scripts"
-	localSbinDir       = "/usr/local/sbin"
-	routeDir           = "/etc/networkd-dispatcher/routable.d"
-	nmDispatcherFile   = "/etc/NetworkManager/dispatcher.d/90-kunlun-rdma-routes"
-	managementUdevFile = "/etc/udev/rules.d/70-kunlun-management-net.rules"
-	rdmaUdevFile       = "/etc/udev/rules.d/71-kunlun-rdma-net.rules"
-)
-
-// requiredKernelCmdline mirrors internal/runner/stage_kernel.go.
+// requiredKernelCmdline mirrors internal/runner/stage_kernel.go. It stays a
+// local vocabulary list, not a path or a record shape.
 var requiredKernelCmdline = []string{"rw", "biosdevname=0", "iommu=pt", "mitigations=off", "nokaslr"}
 
 // env is the resolved observation context.

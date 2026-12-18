@@ -12,28 +12,6 @@ import (
 	"time"
 )
 
-const (
-	networkRollbackUnit    = "envinit-network-rollback"
-	networkRollbackDirPath = "/var/lib/envinit/network-rollback"
-	networkRollbackScript  = "rollback.sh"
-	networkRollbackState   = "snapshot.json"
-)
-
-type networkRollbackSnapshot struct {
-	Version   int                `json:"version"`
-	CreatedAt time.Time          `json:"created_at"`
-	Backend   string             `json:"backend"`
-	Deadline  int                `json:"deadline_seconds"`
-	Files     []rollbackFile     `json:"files"`
-	Links     []ownedNetworkLink `json:"links"`
-	Routes    []ownedRouteObject `json:"routes"`
-}
-
-type rollbackFile struct {
-	Path    string `json:"path"`
-	Existed bool   `json:"existed"`
-}
-
 func (a *App) networkRollbackSeconds() int {
 	return a.Bundle.Defaults.EffectiveNetworkRollbackSeconds()
 }

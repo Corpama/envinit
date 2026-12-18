@@ -26,13 +26,6 @@ import (
 // reported as "free", and an unreadable /proc/locks degrades to the pid
 // heuristic, which is labelled as such in the output.
 
-type lockHolder struct {
-	PID       int       `json:"pid"`
-	StartedAt time.Time `json:"started_at"`
-	Version   string    `json:"version,omitempty"`
-	Stage     string    `json:"stage,omitempty"`
-}
-
 type lockState struct {
 	Exists     bool   `json:"exists"`
 	Held       string `json:"held"` // yes | no | unknown

@@ -15,13 +15,6 @@ import (
 	"time"
 )
 
-type probeRecovery struct {
-	Version     int    `json:"version"`
-	Interface   string `json:"interface"`
-	MAC         string `json:"mac"`
-	RestoreDown bool   `json:"restore_down"`
-}
-
 func (a *App) recoverInterruptedProbe() error {
 	path := a.targetPath(probeRecoveryFile)
 	raw, err := os.ReadFile(path)

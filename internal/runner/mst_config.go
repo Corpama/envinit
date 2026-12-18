@@ -16,23 +16,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-const mstSelectionFile = "/var/lib/envinit/mst-devices.json"
-
-type mstDevice struct {
-	Path        string `json:"mst"`
-	PCI         string `json:"pci,omitempty"`
-	Net         string `json:"net,omitempty"`
-	Recommended bool   `json:"-"`
-	Reason      string `json:"-"`
-}
-
-type mstSelection struct {
-	SchemaVersion  int         `json:"schema_version,omitempty"`
-	RDMAInterfaces []string    `json:"rdma_interfaces,omitempty"`
-	RDMAMACs       []string    `json:"rdma_macs,omitempty"`
-	Devices        []mstDevice `json:"mlxconfig_devices"`
-}
-
 type mstStatusDevice struct {
 	PCI string
 	Net string

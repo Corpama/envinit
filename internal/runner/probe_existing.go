@@ -6,10 +6,6 @@ import (
 	"strings"
 )
 
-// probeRecoveryFile records a NIC that was brought up only for gateway probing,
-// so an interrupted probe can be undone on the next run.
-const probeRecoveryFile = "/var/lib/envinit/rdma-probe.json"
-
 type probeAddress struct {
 	Address string `json:"local"`
 	Scope   string `json:"scope"`

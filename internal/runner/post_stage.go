@@ -97,7 +97,7 @@ func (a *App) runPowerAction(powerAction resolvedPowerAction) error {
 	if err != nil {
 		return err
 	}
-	switch previous.outcome() {
+	switch operationOutcome(previous) {
 	case operationOutcomeSuccess:
 		if !a.RerunRecorded {
 			a.logf("power %s already succeeded once and has no verifiable target state; it is never repeated automatically", action)
@@ -398,7 +398,7 @@ func (a *App) ensurePostBootService() error {
 	if err != nil {
 		return err
 	}
-	identityPath := "/var/lib/envinit/post-boot-physical.sha256"
+	identityPath := postBootStateFile
 	savedIdentity, readErr := os.ReadFile(a.targetPath(identityPath))
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return readErr

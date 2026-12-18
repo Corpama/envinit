@@ -11,20 +11,11 @@ import (
 	"time"
 )
 
-const networkWorkerRequest = "/var/lib/envinit/network-worker.json"
-const networkWorkerResult = "/var/lib/envinit/network-worker-result.json"
-const networkWorkerLog = "/var/lib/envinit/network-worker.log"
-const networkWorkerUnit = "envinit-network-apply"
-
 type networkWorkerInput struct {
 	App          *App               `json:"app"`
 	Bindings     []interfaceBinding `json:"bindings"`
 	SourceRecord json.RawMessage    `json:"source_record,omitempty"`
 	HasSource    bool               `json:"has_source"`
-}
-
-type networkWorkerOutput struct {
-	Error string `json:"error,omitempty"`
 }
 
 // Only the reviewed, non-interactive network stage is detached. Later stages
@@ -100,7 +91,7 @@ func (a *App) runDetachedNetworkStage() error {
 	var unlock func()
 	var lockErr error
 	for {
-		unlock, lockErr = acquireExecutionLock(a.targetPath("/var/lib/envinit/apply.lock"))
+		unlock, lockErr = acquireExecutionLock(a.targetPath(applyLockFile))
 		if lockErr == nil {
 			break
 		}
@@ -155,7 +146,7 @@ func RunNetworkWorker() (err error) {
 	deadline := time.NewTimer(60 * time.Second)
 	defer deadline.Stop()
 	for {
-		unlock, err = acquireExecutionLock("/var/lib/envinit/apply.lock")
+		unlock, err = acquireExecutionLock(applyLockFile)
 		if err == nil {
 			break
 		}

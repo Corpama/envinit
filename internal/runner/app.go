@@ -16,18 +16,7 @@ import (
 )
 
 const (
-	netplanDir             = "/etc/netplan"
-	networkScriptsDir      = "/etc/sysconfig/network-scripts"
-	nmDispatcherFile       = "/etc/NetworkManager/dispatcher.d/90-kunlun-rdma-routes"
-	routeDir               = "/etc/networkd-dispatcher/routable.d"
-	localSbinDir           = "/usr/local/sbin"
-	managementUdevFile     = "/etc/udev/rules.d/70-kunlun-management-net.rules"
-	rdmaUdevFile           = "/etc/udev/rules.d/71-kunlun-rdma-net.rules"
-	rdmaSelectedFile       = "/var/lib/envinit/selected_interfaces"
-	defaultBackupRoot      = "/var/lib/envinit/backups"
-	legacyRDMASelectedFile = "/etc/rdma/rdma_conf/selected_interfaces"
-	sysctlFile             = "/etc/sysctl.conf"
-	grubFile               = "/etc/default/grub"
+	defaultBackupRoot = "/var/lib/envinit/backups"
 
 	kunlunModprobeFile = "/etc/modprobe.d/kunlun.conf"
 
@@ -167,7 +156,7 @@ func (a *App) Apply() error {
 		interruptCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stopSignals()
 		a.interruptCtx = interruptCtx
-		unlock, err := acquireExecutionLockWithHolder(a.targetPath("/var/lib/envinit/apply.lock"), executionLockHolder{
+		unlock, err := acquireExecutionLockWithHolder(a.targetPath(applyLockFile), executionLockHolder{
 			PID:       os.Getpid(),
 			StartedAt: time.Now().UTC(),
 			Version:   a.Version,
@@ -278,7 +267,7 @@ func (a *App) runStage(stage string) error {
 		return fmt.Errorf("%w: stage %s needs the NIC left behind by an interrupted RDMA probe (%v); fix the interface and delete %s, or rerun with stages that do not touch RDMA NICs", ErrManualIntervention, stage, a.probeBlocked, a.targetPath(probeRecoveryFile))
 	}
 	if !a.DryRun {
-		updateLockHolderStage(a.targetPath("/var/lib/envinit/apply.lock"), stage)
+		updateLockHolderStage(a.targetPath(applyLockFile), stage)
 	}
 	previousTimeout := a.currentStageTimeout
 	a.currentStageTimeout = a.Bundle.ApplyTimeouts.StageTimeout(stage)

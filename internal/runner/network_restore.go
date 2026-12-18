@@ -11,30 +11,6 @@ import (
 	"time"
 )
 
-const (
-	networkChangingSentinel = "/run/envinit-network-changing"
-	networkRestoreTodoFile  = "/var/lib/envinit/network-restore-todo.json"
-	networkDeferredFile     = "/var/lib/envinit/network-deferred.json"
-)
-
-type networkRestoreTodo struct {
-	Version   int       `json:"version"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Reason    string    `json:"reason"`
-	Pending   []string  `json:"pending"`
-}
-
-// deferredNetworkRecord marks a completed deferred network change: the files are
-// final, runtime convergence awaits reboot. It is not a live success claim.
-type deferredNetworkRecord struct {
-	Version     int                         `json:"version"`
-	Fingerprint string                      `json:"fingerprint"`
-	CompletedAt time.Time                   `json:"completed_at"`
-	Files       map[string]string           `json:"files"`
-	Roles       map[string]string           `json:"roles"`
-	Runtime     map[string]ownedRouteObject `json:"runtime,omitempty"`
-}
-
 func (a *App) readNetworkTransactionFile() *networkTransaction {
 	if a.networkTransaction != nil {
 		return a.networkTransaction

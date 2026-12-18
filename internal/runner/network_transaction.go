@@ -14,44 +14,6 @@ import (
 	"envinit/internal/spec"
 )
 
-const networkTransactionFile = "/var/lib/envinit/network-transaction.json"
-const networkManifestFile = "/var/lib/envinit/network-files.json"
-
-// Old remains the last committed ownership record until both persistent and
-// live configuration have been verified. Writes are journaled BEFORE replacing
-// files, including when a process dies between rename(2) and saving progress.
-type networkTransaction struct {
-	Version     int               `json:"version"`
-	Fingerprint string            `json:"fingerprint"`
-	Phase       string            `json:"phase"`
-	Old         networkManifest   `json:"old"`
-	Next        *networkManifest  `json:"next,omitempty"`
-	Writes      map[string]string `json:"writes"`
-	Retired     map[string]bool   `json:"retired"`
-	// Adopted records pre-existing files this transaction takes over because
-	// defaults.network_ownership=warn: path -> digest of the content found on
-	// disk before envinit replaced it. It is deliberately NOT part of
-	// Old.Files: seeding Old.Files on a fresh machine would make
-	// beginNetworkTransaction start a legacy topology migration.
-	Adopted      map[string]string `json:"adopted,omitempty"`
-	Topology     networkTopology   `json:"topology"`
-	PlannedFiles map[string]string `json:"planned_files,omitempty"`
-	RestoreFiles map[string]string `json:"restore_files,omitempty"`
-	Actions      []networkAction   `json:"actions,omitempty"`
-}
-
-type networkAction struct {
-	ID       string   `json:"id"`
-	Kind     string   `json:"kind"`
-	Target   string   `json:"target"`
-	Status   string   `json:"status"`
-	Error    string   `json:"error,omitempty"`
-	Command  []string `json:"command,omitempty"`
-	Before   string   `json:"before,omitempty"`
-	After    string   `json:"after,omitempty"`
-	Attempts int      `json:"attempts,omitempty"`
-}
-
 func (a *App) beginNetworkAction(kind, target string) (int, error) {
 	if a.networkTransaction == nil {
 		return -1, nil
@@ -526,7 +488,7 @@ func (a *App) suspendOwnedRouteReplay() error {
 	if tx == nil || a.DryRun || !a.Bundle.ApplyNetworkImmediately() {
 		return nil
 	}
-	if err := atomicWriteFile(a.targetPath("/run/envinit-network-changing"), []byte("network apply\n"), 0o600); err != nil {
+	if err := atomicWriteFile(a.targetPath(networkChangingSentinel), []byte("network apply\n"), 0o600); err != nil {
 		return err
 	}
 	unchanged := reflect.DeepEqual(tx.Old.Topology, tx.Topology)

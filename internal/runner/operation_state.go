@@ -15,8 +15,6 @@ import (
 	"unicode/utf8"
 )
 
-const operationsDir = "/var/lib/envinit/operations"
-
 // Recorded statuses. Older state files used verified/unverified/unknown; they
 // are mapped onto success/failed at read time, so no migration is required.
 const (
@@ -30,23 +28,11 @@ const (
 	operationOutcomeUnknown     = "unknown"
 )
 
-type operationState struct {
-	Version         int             `json:"version"`
-	ID              string          `json:"id"`
-	Fingerprint     string          `json:"fingerprint"`
-	Input           json.RawMessage `json:"input,omitempty"`
-	CompletionCheck string          `json:"completion_check,omitempty"`
-	Status          string          `json:"status"`
-	Verification    string          `json:"verification,omitempty"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	Error           string          `json:"error,omitempty"`
-	Attempts        int             `json:"attempts,omitempty"`
-	FirstSuccessAt  *time.Time      `json:"first_success_at,omitempty"`
-}
-
-// outcome normalizes legacy and current statuses onto the three decisions the
-// runner cares about: it succeeded, it failed, or it was interrupted.
-func (s operationState) outcome() string {
+// operationOutcome normalizes legacy and current statuses onto the three
+// decisions the runner cares about: it succeeded, it failed, or it was
+// interrupted. It is a package function because operationState is an alias of
+// stateeval.OperationState, so no method can be declared on it here.
+func operationOutcome(s operationState) string {
 	switch strings.TrimSpace(s.Status) {
 	case operationStatusSuccess, "verified", "unverified":
 		return operationOutcomeSuccess
@@ -166,7 +152,7 @@ func (a *App) executeRecordedOp(op recordedOperation, run func() error) error {
 	if err != nil {
 		return err
 	}
-	previousOutcome := previous.outcome()
+	previousOutcome := operationOutcome(previous)
 
 	// A record must prove it belongs to *this* run before it may suppress work:
 	// the skip decision below looks at the recorded status only, so a changed

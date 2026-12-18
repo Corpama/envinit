@@ -17,8 +17,6 @@ import (
 // those artifacts behind in system directories, so every artifact is recorded
 // in a journal before it is created and the next start sweeps what is left.
 
-const tempJournalFile = "/var/lib/envinit/tmp-journal"
-
 // tempArtifactPrefixes lists every temporary name envinit creates next to a
 // live file. The sweep only removes entries that match one of them, so a
 // foreign file in the same directory is never touched.
