@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -20,55 +19,19 @@ func networkProfileUUID(name string) string {
 }
 
 func (a *App) desiredNetworkTopology(bindings []interfaceBinding) networkTopology {
-	t := networkTopology{Backend: a.networkBackend()}
-	if a.networkTransaction != nil && !a.configureManagementNetwork() {
-		for _, link := range a.networkTransaction.Old.Topology.Links {
-			if link.Role == "mgmt" {
-				t.Links = append(t.Links, link)
-			}
-		}
+	in := stateeval.DesiredTopologyInput{
+		// The backend is resolved here, never inside stateeval: detection runs
+		// commands, so it stays on this side of the boundary.
+		Backend:     a.networkBackend(),
+		Bundle:      a.Bundle,
+		Machine:     a.Machine,
+		Bindings:    bindings,
+		HasPrevious: a.networkTransaction != nil,
 	}
-	for _, b := range bindings {
-		if b.Kind == "mgmt" && !a.configureManagementNetwork() {
-			continue
-		}
-		link := ownedNetworkLink{Name: b.Name, Role: b.Kind, MAC: b.MAC}
-		if b.Kind == "mgmt" {
-			link.MTU = a.Machine.MgmtMTU
-			if len(a.Machine.MgmtIfaces) > 1 {
-				link.Master = a.Machine.MgmtBondName
-			} else {
-				link.Address = fmt.Sprintf("%s/%d", a.Machine.MgmtIP, a.Machine.MgmtPrefix)
-				link.Gateway = a.Machine.MgmtGateway
-			}
-		} else if a.Bundle.RDMAConfigureIPRoute() {
-			for _, item := range a.Machine.RDMA {
-				if item.Name == b.Name {
-					link.Address = fmt.Sprintf("%s/%d", item.IP, item.Prefix)
-					link.MTU = a.Machine.RDMAMTU
-				}
-			}
-		}
-		if t.Backend == "networkmanager" && (link.Role == "mgmt" || a.Bundle.RDMAConfigureIPRoute()) {
-			link.UUID = networkProfileUUID(link.Name)
-		}
-		t.Links = append(t.Links, link)
+	if a.networkTransaction != nil {
+		in.Previous = a.networkTransaction.Old.Topology
 	}
-	if a.configureManagementNetwork() && len(a.Machine.MgmtIfaces) > 1 {
-		link := ownedNetworkLink{Name: a.Machine.MgmtBondName, Role: "mgmt", Bond: true, BondMode: a.Machine.BondMode, MTU: a.Machine.MgmtMTU,
-			Address: fmt.Sprintf("%s/%d", a.Machine.MgmtIP, a.Machine.MgmtPrefix), Gateway: a.Machine.MgmtGateway}
-		if t.Backend == "networkmanager" {
-			link.UUID = networkProfileUUID(link.Name)
-		}
-		t.Links = append(t.Links, link)
-		for i := range t.Links {
-			if t.Links[i].Role == "mgmt" && !t.Links[i].Bond && containsString(a.Machine.MgmtIfaces, t.Links[i].Name) {
-				t.Links[i].Master = a.Machine.MgmtBondName
-			}
-		}
-	}
-	sort.Slice(t.Links, func(i, j int) bool { return t.Links[i].Name < t.Links[j].Name })
-	return t
+	return stateeval.DesiredNetworkTopology(in)
 }
 
 func topologyLink(t networkTopology, name string) (ownedNetworkLink, bool) {
@@ -76,54 +39,47 @@ func topologyLink(t networkTopology, name string) (ownedNetworkLink, bool) {
 }
 
 func (a *App) actualOwnedLink(link ownedNetworkLink) (string, error) {
-	if link.Bond {
-		if !a.interfaceExists(link.Name) {
-			return "", nil
-		}
-		if !a.pathExists(filepath.Join("/sys/class/net", link.Name, "bonding")) {
-			return "", fmt.Errorf("owned bond %s is occupied by a different device", link.Name)
-		}
-		return link.Name, nil
-	}
-	if link.MAC == "" {
-		return "", fmt.Errorf("missing physical identity for owned link %s", link.Name)
-	}
-	byMAC, _, err := localInterfaceIndex(a.Root)
-	if err != nil {
-		return "", err
-	}
-	return byMAC[strings.ToLower(link.MAC)], nil
+	return stateeval.ActualOwnedLink(a.interfaceObserver(), a.Root, link)
 }
 
 func (a *App) interfaceMaster(name string) string {
-	p, err := os.Readlink(a.targetPath(filepath.Join("/sys/class/net", name, "master")))
-	if err != nil {
-		return ""
-	}
-	return filepath.Base(p)
+	return stateeval.InterfaceMaster(a.interfaceObserver(), a.Root, name)
 }
 
 func (a *App) interfaceAddresses(name string) ([]string, error) {
-	out, err := a.captureCmd("", nil, "ip", "-j", "-4", "address", "show", "dev", name)
-	if err != nil {
-		return nil, err
-	}
-	var links []struct {
-		AddrInfo []struct {
-			Local  string `json:"local"`
-			Prefix int    `json:"prefixlen"`
-		} `json:"addr_info"`
-	}
-	if err := json.Unmarshal([]byte(out), &links); err != nil {
-		return nil, fmt.Errorf("decode addresses for %s: %w", name, err)
-	}
-	var result []string
-	for _, link := range links {
-		for _, addr := range link.AddrInfo {
-			result = append(result, fmt.Sprintf("%s/%d", addr.Local, addr.Prefix))
-		}
-	}
-	return result, nil
+	return stateeval.InterfaceAddresses(a.interfaceObserver(), name)
+}
+
+// appInterfaceObserver is the live implementation of the three topology
+// capability interfaces of internal/stateeval. It reads sysfs and runs the
+// read-only ip(8) address query; it never changes an interface.
+type appInterfaceObserver struct {
+	app *App
+}
+
+func (a *App) interfaceObserver() appInterfaceObserver { return appInterfaceObserver{app: a} }
+
+func (o appInterfaceObserver) InterfaceExists(netDir string, name string) bool {
+	info, err := os.Stat(filepath.Join(netDir, name))
+	return err == nil && info.IsDir()
+}
+
+func (o appInterfaceObserver) PathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func (o appInterfaceObserver) InterfaceIndex(root string) (map[string]string, error) {
+	byMAC, _, err := localInterfaceIndex(root)
+	return byMAC, err
+}
+
+func (o appInterfaceObserver) ReadLink(path string) (string, error) {
+	return os.Readlink(path)
+}
+
+func (o appInterfaceObserver) QueryAddresses(name string) (string, error) {
+	return o.app.captureCmd("", nil, "ip", "-j", "-4", "address", "show", "dev", name)
 }
 
 func containsString(items []string, value string) bool {

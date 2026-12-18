@@ -1,72 +1,18 @@
 package runner
 
 import (
-	"errors"
-	"fmt"
 	"net"
 	"os"
-	"slices"
-	"sort"
-	"strings"
 
 	"envinit/internal/spec"
 	"envinit/internal/stateeval"
 )
 
+// root is accepted and deliberately unused: auto-matching reads the live host
+// (hostname, local addresses, local MACs), which is not the alternate root the
+// caller passes. The parameter stays so the call sites do not change.
 func matchMachine(records []spec.MachineRecord, host string, root string, localMACs []string) (spec.MachineRecord, error) {
-	if strings.TrimSpace(host) != "" {
-		for _, record := range records {
-			if matchesRecord(record, host) {
-				return record, nil
-			}
-		}
-		return spec.MachineRecord{}, fmt.Errorf("inventory does not contain host %q", host)
-	}
-
-	hostname, _ := os.Hostname()
-	localIPs := localIPv4s()
-
-	var hostnameMatches []spec.MachineRecord
-	for _, record := range records {
-		if hostname != "" && (strings.EqualFold(record.Hostname, hostname) || strings.EqualFold(record.HostID, hostname)) {
-			hostnameMatches = append(hostnameMatches, record)
-		}
-	}
-	if len(hostnameMatches) == 1 {
-		return hostnameMatches[0], nil
-	}
-
-	var ipMatches []spec.MachineRecord
-	for _, record := range records {
-		if slices.Contains(localIPs, strings.TrimSpace(record.MgmtIP)) {
-			ipMatches = append(ipMatches, record)
-			continue
-		}
-		for _, item := range record.RDMA {
-			if slices.Contains(localIPs, strings.TrimSpace(item.IP)) {
-				ipMatches = append(ipMatches, record)
-				break
-			}
-		}
-	}
-	if len(ipMatches) == 1 {
-		return ipMatches[0], nil
-	}
-
-	var macMatches []spec.MachineRecord
-	for _, record := range records {
-		for _, mac := range recordMACs(record) {
-			if slices.Contains(localMACs, mac) {
-				macMatches = append(macMatches, record)
-				break
-			}
-		}
-	}
-	if len(macMatches) == 1 {
-		return macMatches[0], nil
-	}
-
-	return spec.MachineRecord{}, errors.New("failed to auto-match the current machine; specify --host with a hostname/mgmt_ip from the inventory, or add MAC addresses to the inventory")
+	return stateeval.SelectMachine(records, host, localMACs, hostMachineFacts{})
 }
 
 func matchesRecord(record spec.MachineRecord, host string) bool {
@@ -74,28 +20,36 @@ func matchesRecord(record spec.MachineRecord, host string) bool {
 }
 
 func localIPv4s() []string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, iface := range ifaces {
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range addrs {
-			ipNet, ok := addr.(*net.IPNet)
-			if !ok || ipNet.IP == nil || ipNet.IP.To4() == nil {
-				continue
-			}
-			out = append(out, ipNet.IP.String())
-		}
-	}
-	sort.Strings(out)
-	return out
+	return stateeval.LocalIPv4s(hostLocalAddresses{})
 }
 
 func recordMACs(record spec.MachineRecord) []string {
 	return stateeval.RecordMACs(record)
+}
+
+// hostMachineFacts is the live implementation of the machine-selection
+// capability of internal/stateeval. Both methods are only called when no host
+// was named, so neither runs on the explicit-host path.
+type hostMachineFacts struct{}
+
+func (hostMachineFacts) Hostname() (string, error) { return os.Hostname() }
+
+func (hostMachineFacts) LocalIPv4s() []string { return localIPv4s() }
+
+// hostLocalAddresses is the live implementation of the local address
+// capability: it lists the host's interfaces and their addresses and does
+// nothing else.
+type hostLocalAddresses struct{}
+
+func (hostLocalAddresses) Interfaces() ([]stateeval.HostInterface, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]stateeval.HostInterface, 0, len(ifaces))
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		out = append(out, stateeval.HostInterface{Name: iface.Name, Addrs: addrs, Err: err})
+	}
+	return out, nil
 }
