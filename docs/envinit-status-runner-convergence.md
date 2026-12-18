@@ -318,3 +318,111 @@ if 有 pending { 写 todo；返回错误 }
 | 5 | 是否加"副本残留"的持续检查 | **加，但不用"扫描 replica 标注"做判据**（现在有 21 处这类注释，靠注释判断等于靠自觉）。改成三条结构性检查：`internal/status` 不 import `internal/runner`；`internal/stateeval` 里不出现写操作与 `exec.Command`；第 4 条的行号有效性（文件存在、行号不超出文件长度）。 |
 
 本方案的实施（§5 的阶段 0-5）在 sentinel 提交之后进行。
+
+---
+
+## 10. 落地记录（2026-12-18）
+
+§5 的阶段 0-5 全部完成。本节记录实际做了什么、与方案的出入、以及**尚未验证的部分**。
+
+### 10.1 提交
+
+sentinel 修复（§8.5）先单独提交，随后是收敛本身：
+
+| 提交 | 内容 |
+| --- | --- |
+| `d89a832` | sentinel 语义修复（§8.5，与收敛无关） |
+| `5695a17` / `b38f19d` / `4fea8ec` | 阶段 0-1：建包、盘点、JSON 结构往返测试 |
+| （wave 1） | 阶段 2 前半：25 个纯叶子判定 |
+| （wave 2） | 阶段 2 后半：28 个观测型判定 + preflight 抽取 + 旧状态读取顺序 |
+| `33dccfb` | `internal/status/reader.go`（492 行）+ `reader_test.go`（820 行，26 个测试）：stateeval 全部 18 个窄能力接口的 status 侧适配器 |
+| `e88d380` / `be1e2a7` | 阶段 4 的前两条结构性测试 |
+| `6a1a36f` | wave 3-A：`internal/status/env.go` + `commands.go` |
+| `a8f9fb0` | wave 3-B：`internal/status/items.go` + `locks.go` |
+| `7800ee5` | wave 3-C：`internal/status/gates.go` |
+| `2109e65` / `ddf8694` / `a5c0879` | 三条 lane 分支 `--no-ff` 合并 |
+| `477cc80` | 阶段 4 的第三条结构性测试 `internal/status/source_reference_test.go` |
+| `c04931b` | 阶段 5 清理（§10.5） |
+
+`33dccfb..HEAD` 的净改动：`commands.go` 91、`env.go` 406、`gates.go` 549、`items.go` 474、`locks.go` 18、`status_test.go` 556 行（+1050 / −1044）。**未推送、未打 tag、未写 release notes。**
+
+### 10.2 现在的形状
+
+- `internal/stateeval`：25 个源文件、23 个测试文件、100 个测试函数。37 个路径常量与 24 个记录类型全仓**只有一份定义**。
+- `internal/status`：61 个测试函数。`internal/status` 不 import `internal/runner`（传递性也检查）。
+- `internal/status` 里的 `internal/{runner,stateeval}/<file>.go:<line>` 引用共 **132 处**（stateeval 55、runner 77），全部通过 `source_reference_test.go` 的有效性断言。
+
+### 10.3 结构性检查（§5.5、§9 第 5 条）
+
+| 检查 | 文件 | 判据 |
+| --- | --- | --- |
+| status ↛ runner | `internal/status/import_boundary_test.go` | 传递性 import 断言 |
+| stateeval 只读 | `internal/stateeval/readonly_test.go` | 按**直接 import 与源码**扫描，不出现写操作与 `exec.Command`。**不用 `go list -deps`**：`path/filepath` 会传递性地把 `os` 带进来 |
+| 引用不陈旧 | `internal/status/source_reference_test.go` | 文件存在、`1 ≤ start ≤ end ≤ 文件长度`、`error at` 落在区间内；一条都找不到时也算失败 |
+
+三条都做过变异验证（把被检查的代码改坏 → 测试 FAIL → 还原 → PASS）。
+
+第三条测试**在收敛前的树上就抓到 6 处已经陈旧的引用**（`machine_match.go:15-69`、`network_ownership.go:436-453`、`network_restore.go:142-174`、`binding_state.go:74-115`、`render_config.go:587-631`、`stage_kernel.go:87-127`，行号都超出文件长度），已全部修正。这说明"运维照着 source 翻会翻到错的行"不是假想风险。
+
+### 10.4 收敛带来的 status 输出变化
+
+**收敛不是纯重构。** 原来 status 的手抄件并不都忠实于 runner，下列行为变了（收敛到 runner 语义 = apply 实际跑的那份）：
+
+**拓扑闸门（`gates.go`）**
+- preflight 现在**只报第一处**违规（stateeval 遇第一处即返回；旧副本收集全部）。
+- 读/探测出错现在**中止比较**（无 findings + "无法判定"），旧副本是静默跳过。
+- "旧拓扑"的解析改用 apply 的口径：事务指纹不符或版本 ≠ 1、事务损坏/不可读、清单版本不是 1/2 → "无法判定"。
+- 两个状态文件都不存在时，现在按**空**旧拓扑比较，于是 `target-*` / `name-occupied` / `bond-unowned` 可能触发，旧实现此时什么都不报。
+- 记录的 MAC 不再 `TrimSpace`；`RetiredSysctlKey` 查 `byMAC` 前不再转小写 → 记录里带空白或大写的 MAC 会失配，对应闸门不再触发。
+
+**sysctl 闸门**
+- `sysctl-owned-edits`：`/etc/sysctl.conf` 缺失现在是 `blocking: no`（apply 当作空）；conf 不可读的检查提到 ownership/事务之前；sysctl 事务无法解析 → `unknown`；多个被改键时命名的键按 stateeval 的 map 顺序而非 `sortedKeys`。
+- `sysctl-retired-runtime`：键的遍历顺序改为 stateeval 的 map 顺序；不可读时的消息形状变了（闸门仍是 `unknown`）。
+- `sysctl-ownership-version`：**没有** `version` 字段的记录现在被接受（`no`）；旧实现报 `yes` "unsupported sysctl ownership version 0"。
+
+**其它**
+- `--root` 非 `/` 时 `addressQuery` 拒绝执行 `ip`，`topology-unmanaged-address` / `topology-target-address` 不再能产出 finding（`blocking` 仍强制 `unknown`，不会变成"无问题"）。
+- `interfaceAddresses` / `sysctlRuntime` 现在拒绝空、以 `-` 开头、或含 `/`、NUL、换行、制表符、空格的 operand。
+- `network-ownership` 的 unknown 原因不再套 status 自己的格式串，改为 stateeval 的原始读错误。
+- 80 处 `blockers[].source` / `notes[]` 引用字符串改为指向判定现在所在的位置。
+- `approximationLabel` 改写为：比较逻辑与 apply 共用（`internal/stateeval.TopologyPreflight`），但实际链路状态来源不同——status 不探测网卡，只按 sysfs 与只读查询推导，因此结论不等于 apply 的实际判定。
+
+`remedy.go` 未动；12 条清单外闸门仍是 `remedy.kind: manual` + `reset_state_target: null`；拓扑闸门仍是 `blocking: unknown`；JSON schema、`schema_version`、退出码未变。
+
+### 10.5 阶段 5 清理
+
+- `internal/status` 里的 `replica / replicates / mirrors / kept identical` 注释全部删除（唯一残留是 `import_boundary_test.go` 里解释"为什么不用注释做判据"的那句）。
+- `docs/envinit-status-design.md` §12.2 第 4 条改为"已按 §7.3 收敛"；§12.3 补上三条结构性保证；§12.5 标为已完成。
+- 删除收敛后无引用的包装：`internal/runner` 的 `serviceActive`、`(*App).detectIfcfgNetworkBackend`、`(*App).detectGrubOutputPath`、`(*App).relativeToRoot`；`internal/status` 的 `(*env).detectGrubOutputPath`。
+- **删除 `stateeval.Reader`**：零实现者、零使用者、零测试引用。它的 `Run(name, args ...string)` 是一个不受约束的命令入口，与 status 的精确 argv 只读白名单直接冲突，留在那里只会诱导下一个人把只读边界绕开。`Outcome` / `Result` 保留（两侧仍在用）。
+
+### 10.6 保留的 status-only 行为（每条都有理由）
+
+status 只读、离线，这些是它**本来就该有**的，不收敛：
+
+- `matchMachine` 的 `--root` 守卫（离线根下不做自动机器匹配）。
+- status 里的 `serviceActive`：它**就是** `BackendSystemQuery.ServiceIsActive` 这个能力方法的实现；改写成 `stateeval.ServiceActive(backendSystemQuery{}, …)` 会无限递归。判定在 stateeval，这里只是观测——与 runner 的分工一致。
+- `lookPath`、`shortDigest`、`pathExists` / `unitActiveState` / `timerArmed`、`env.readFile` / `readResult`（与 `observeStateFile` 两条读路径不混用）。
+- `locks.go` 的全部锁观测助手。
+- `gateSysctlRetiredRuntime` 的 `--root` 拒绝。
+- status 自己选"旧拓扑从哪来"（先事务、否则已提交的清单）——这是读取策略，不是判定。
+- `!haveBundle || !haveMachine` 与 `apply_network_immediately=false` 的提前返回。
+- `nonProbingBindings`：**runner 里没有这个函数**，且两边都不是 apply 的真实输入（apply 调的是 `desiredNetworkTopology(a.confirmedNICBindings())`），收敛无从谈起。
+- 凡是 apply 会中止的地方，status 一律报 `unknown`。
+
+### 10.7 验收标准（§7）逐条
+
+| # | 标准 | 结果 |
+| --- | --- | --- |
+| 1 | 无 replica 标注 | ✅ |
+| 2 | 常量与结构体只有一份定义 | ✅ |
+| 3 | §5.5 两个测试存在且通过 | ✅（另加第三条，见 §10.3） |
+| 4 | 全量测试通过，每个搬走的闸门做过 mutation check | ✅ 每个 lane ≥3 处变异检查，均"改坏→FAIL→还原→PASS" |
+| 5 | 收敛前后 `env_init status` 输出 diff | ❌ **未做** |
+
+### 10.8 尚未处理 / 未验证
+
+- **§7 第 5 条未验证**：没有在真实机器上对同一份 bundle/inventory 做收敛前后的 `envinit status` 输出 diff。§10.4 的全部差异来自**逐条比对旧副本与新实现的源码**，不是实测输出。
+- **`internal/runner` 缺少 `network-transaction.json` 不可读/损坏的测试**。这条安全关键路径目前只被 `internal/stateeval` 的新测试覆盖。这是**收敛之前就存在**的缺口，不是本次引入的，但值得补。
+- 基线上就已无引用、本次未动的死代码（不在范围内，仅记录）：`internal/status/remedy.go` 的 `manualRemedy` / `rmCommand` / `blockerf`，`internal/status/status.go` 的 `Unwrap`，`internal/runner` 的 `app.go CanonicalStage`、`file_ops.go aggregateInterface`、`machine_match.go matchesRecord` + `recordMACs`、`stage_kernel.go GlobBelowRoot`。
+- 各 lane 分支 `omos/stateeval-*` 仍存在（提交已并入 `main`），删除需另行批准。

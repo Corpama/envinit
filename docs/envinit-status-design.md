@@ -1028,7 +1028,7 @@ fingerprint, err := copyApp.applyConfigurationFingerprint()
 | 1 | §4.2 共 20 项 | **21 项** | (18) 同时覆盖 `rollback-timer` 与 `rollback-snapshot` 两个独立 reset-state target；合成一项会让 `reset_state_target` 只能填一个。拆成 `rollback-timer`（systemd unit）与 `rollback-snapshot`（目录）两项，各自对应唯一 target。 |
 | 2 | §5.2 把 12 条清单外闸门放进 `items` | 顶层新增 `gates` 数组 | 清单外闸门没有 `reset_state_target`，混进 `items` 会让"每项都有 target"这个不变量失效。`summary.gates` / `gates_blocking` / `gates_unknown` 单独计数。 |
 | 3 | §5.2 `remedy.kind` 含 `none` | 取值只有 `flag` / `reset-state` / `manual` / `automatic`，**从不输出 `none`** | `none` 的原意是"没有 CLI 参数"，等价于 `manual` + `has_cli=false`。新增 `remedy.has_cli` 与 `remedy.dry_run`，并用 `summary.gaps` 统计没有 CLI 出口的条目。 |
-| 4 | §7.3：新增纯判定函数，apply 与 status 共用 | `internal/status` **不 import `internal/runner`**，改为携带未导出判定的**只读副本** | 本次写入范围禁止修改 `internal/runner/*`，无法按 §7.3 重构 apply。副本逐条标注来源 `file:line`。**这是最需要后续收敛的一条**：副本会随 apply 演进漂移。 |
+| 4 | §7.3：新增纯判定函数，apply 与 status 共用 | **已按 §7.3 收敛**：`internal/status` 不 import `internal/runner`，判定搬进新包 `internal/stateeval`，两侧共用同一份实现 | 落地记录见 `docs/envinit-status-runner-convergence.md` §10。原先"携带只读副本"的偏离已消除。 |
 | 5 | §6 退出码 | 与 §6 一致，并按 §10 建议加了 `--strict` | `0` 无阻塞；`1` 存在 `blocking == "yes"`，或 `--strict` 下存在任何 `unknown`；`2` 配置错误。实测见 §12.6。 |
 | 6 | §10：`--root` 下不做锁判定 | 已实现 | 非 `/` 的 root 下锁判定 `method: skipped`、`held: unknown`；同时不做自动机器匹配（需 `--host`），依赖实时网卡 / systemd 的闸门降级为 `unknown`。 |
 
@@ -1037,6 +1037,11 @@ fingerprint, err := copyApp.applyConfigurationFingerprint()
 - 不写、不创建、不重命名、不删除任何文件；**不获取任何 flock**（锁占用只解析 `/proc/locks`，从不 `flock(LOCK_EX|LOCK_NB)`）；不 reload 后端；不停任何 unit。
 - 允许的外部命令只有 `systemctl is-active` / `systemctl status` / `systemctl list-timers`、`ip -j -4 address show`、`sysctl -n`，且仅在 sysfs / `/proc` 无法判定时使用。§3 禁止的 `ethtool -i`、`nmcli`、`ip link set`、`sysctl -w`、`netplan apply`、`udevadm control --reload-rules` 一律不调用。
 - 测试 `TestCollectNeverWritesToTheObservedRoot` 对整个观测 root 做前后快照比对（文件集合、大小、mode、mtime），确认 `Collect()` 不改动任何东西。
+- **这些边界现在由结构保证，不靠约定**（2026-12-18 收敛后新增）：
+  - `internal/status/import_boundary_test.go` 断言 `internal/status` 不 import `internal/runner`（传递性也检查）。
+  - `internal/stateeval/readonly_test.go` 断言 `internal/stateeval` 里不出现写操作与 `exec.Command`（按**直接 import 与源码**扫描，不用 `go list -deps`——`path/filepath` 会传递性地把 `os` 带进来）。
+  - 上面那几个只读命令全部经 `runReadOnlyQuery` 走**精确 argv 白名单**（`ip -j -4 address show dev <operand>` 正好 6 个参数、`sysctl -n <operand>` 正好 2 个，operand 另由 `queryOperandAllowed` 校验），其它命令名一律拒绝；`--root` 非 `/` 时直接拒绝执行并报 `unknown`。
+  - `internal/status/source_reference_test.go` 断言每一处手写的 `internal/{runner,stateeval}/<file>.go:<line>` 引用都指向真实存在的文件、且行号不超出文件长度。
 
 ### 12.4 `/proc/locks` 解析（补充 §11 第 1 条）
 
@@ -1047,20 +1052,14 @@ fingerprint, err := copyApp.applyConfigurationFingerprint()
 - inode 已消失的锁不打印身份字段，无法与路径匹配，直接丢弃；任何无法解析的行一律丢弃，**不读作"空闲"**。
 - `/proc/locks` 不可读时降级到 `processAlive()` 启发式，并在输出里标注 `method: heuristic`。
 
-### 12.5 仍需在 `cmd/envinit/main.go` 中落地
+### 12.5 `cmd/envinit/main.go` 的后续改动（已完成）
 
-status 接线已完成，但下列改动**不在本次写入范围内**，需由 owner 落地。在此之前 `go build ./...`、`go vet ./cmd/envinit/`、`go test ./cmd/envinit/` 都会失败（`internal/status` 自身不受影响）：
+本节原先列出"仍需 owner 落地"的改动——删掉 `--abandon-network-change` 的四处引用，并同步 `cmd/envinit/plan_recovery_flags_test.go`。**这些现在都已落地**：
 
-1. 删除 `--abandon-network-change` 的**四处**（`runOptions` / `newRunFlagSet` / plan 拒绝 / apply 赋值）：
-   - `main.go:499` — `runOptions.abandonNetwork bool` 字段
-   - `main.go:514` — `fs.BoolVar(&opts.abandonNetwork, "abandon-network-change", ...)`
-   - `main.go:549-551` — plan 下的显式拒绝
-   - `main.go:584` — `app.AbandonNetworkChange = !dryRun && opts.abandonNetwork`（当前编译错误的直接原因：`runner.App` 已无该字段）
-2. `cmd/envinit/plan_recovery_flags_test.go`（另一条 lane 的未跟踪文件）仍有四处引用被删参数，需同步：
-   - 第 10 行注释
-   - `TestPlanRecoveryRejectsAbandonNetworkChangeUnderPlan`（第 80-95 行）需整体删除
-   - `TestPlanRecoveryRejectsBothRecoveryFlagsUnderPlan`（第 97-110 行）传入并断言了被删参数
-   - `TestPlanRecoveryDoesNotRejectApplyRecoveryFlags`（第 122 行）的 flag 列表
+- `cmd/envinit/main.go` 里 `runOptions.abandonNetwork`、flag 注册、plan 下的显式拒绝、`app.AbandonNetworkChange` 赋值四处都已删除。
+- `plan_recovery_flags_test.go` 已同步：`TestPlanRecoveryRejectsAbandonNetworkChangeUnderPlan` / `TestPlanRecoveryRejectsBothRecoveryFlagsUnderPlan` 合并为 `TestPlanRecoveryRejectsRemovedAbandonNetworkChangeFlag`（断言该 flag 现在被当作**未定义参数**拒绝），`TestPlanRecoveryDoesNotRejectApplyRecoveryFlags` 的 flag 列表里去掉了它。
+
+`go build ./...`、`go vet ./cmd/envinit/`、`go test -count=1 ./cmd/envinit/` 现在退出码均为 `0`。
 
 ### 12.6 验证
 
@@ -1075,6 +1074,8 @@ status 接线已完成，但下列改动**不在本次写入范围内**，需由
 | `go test -count=1 ./internal/status/ ./cmd/envinit/` | `1` | `internal/status` ok；`cmd/envinit` build failed，同上 |
 
 用 `-overlay`（只替换 `cmd/envinit/main.go` 与 `cmd/envinit/plan_recovery_flags_test.go`，**不写入仓库**）模拟 §12.5 落地后的状态，同一套命令全部通过：`go build` `0`、`go vet` `0`、`go test -count=1 ./internal/status/ ./cmd/envinit/` `0`。
+
+> 上表与本段记录的是**接线当天**的状态（`go build ./...` 当时为 `1`）。§12.5 现已落地，`gofmt -l internal cmd` / `go build ./...` / `go vet ./...` / `go test -count=1 ./...` 现在全部退出码 `0`；`internal/status` 的测试数也已远超 16 个（含收敛后新增的 reader、import 边界、source 引用有效性等结构性测试）。
 
 实测退出码（`--root` 指向临时目录）：空 root `0`；存在一个 `blocking == "yes"` 的项 `1`（加 `--strict` 仍为 `1`）；只有 `unknown` 时 `0`、加 `--strict` 为 `1`；`--bundle` 缺 `--inventory` 为 `2`；未知参数为 `2`；`--help` 为 `0`。
 
