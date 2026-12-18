@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 	"path/filepath"
 )
 
@@ -27,11 +28,7 @@ type treeEntry struct {
 var legacySiblingBackupPattern = regexp.MustCompile(`\.bak\.\d{8}_\d{6}(?:\.\d+)?$`)
 
 func resolveTargetPath(root string, systemPath string) string {
-	if root == "/" || root == "" {
-		return systemPath
-	}
-	clean := strings.TrimPrefix(systemPath, "/")
-	return filepath.Join(root, clean)
+	return stateeval.ResolveTargetPath(root, systemPath)
 }
 
 func localInterfaceIndex(root string) (map[string]string, []string, error) {
@@ -111,18 +108,25 @@ func (a *App) disableExistingNetplan() error {
 	return nil
 }
 
-func (a *App) netplanBackupTargets() []string {
-	targets := []string{}
-	if a.configureManagementNetwork() {
-		targets = append(targets, filepath.Join(netplanDir, "00-kunlun-bond.yaml"))
-	}
-	if !a.Bundle.RDMAConfigureIPRoute() {
-		return targets
-	}
+// networkBackupInput resolves the bundle and record state both backup target
+// lists depend on and hands it to internal/stateeval in neutral form. The two
+// decisions stay in runner because they read the bundle.
+func (a *App) networkBackupInput() stateeval.NetworkBackupInput {
+	rdmaInterfaces := make([]string, 0, len(a.Machine.RDMA))
 	for _, item := range a.Machine.RDMA {
-		targets = append(targets, filepath.Join(netplanDir, fmt.Sprintf("10-kunlun-%s.yaml", item.Name)))
+		rdmaInterfaces = append(rdmaInterfaces, item.Name)
 	}
-	return targets
+	return stateeval.NetworkBackupInput{
+		ConfigureManagementNetwork: a.configureManagementNetwork(),
+		RDMAConfigureIPRoute:       a.Bundle.RDMAConfigureIPRoute(),
+		MgmtIfaces:                 a.Machine.MgmtIfaces,
+		MgmtBondName:               a.Machine.MgmtBondName,
+		RDMAInterfaces:             rdmaInterfaces,
+	}
+}
+
+func (a *App) netplanBackupTargets() []string {
+	return stateeval.NetplanBackupTargets(a.networkBackupInput())
 }
 
 func (a *App) disableExistingAptSources() error {
@@ -225,24 +229,7 @@ func (a *App) relocateLegacyNetworkBackups() error {
 }
 
 func (a *App) ifcfgBackupTargets() []string {
-	targets := []string{}
-	if a.configureManagementNetwork() {
-		if len(a.Machine.MgmtIfaces) == 1 {
-			targets = append(targets, ifcfgPath(a.Machine.MgmtIfaces[0]))
-		} else {
-			targets = append(targets, ifcfgPath(a.Machine.MgmtBondName))
-			for _, iface := range a.Machine.MgmtIfaces {
-				targets = append(targets, ifcfgPath(iface))
-			}
-		}
-	}
-	if !a.Bundle.RDMAConfigureIPRoute() {
-		return targets
-	}
-	for _, item := range a.Machine.RDMA {
-		targets = append(targets, ifcfgPath(item.Name), ifcfgRoutePath(item.Name), ifcfgRulePath(item.Name))
-	}
-	return targets
+	return stateeval.IfcfgBackupTargets(a.networkBackupInput())
 }
 
 func (a *App) moveToBackup(path string) error {

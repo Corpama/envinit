@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"envinit/internal/stateeval"
 )
 
 var requiredKernelCmdline = []string{"rw", "biosdevname=0", "iommu=pt", "mitigations=off", "nokaslr"}
@@ -122,9 +124,5 @@ func (a *App) detectGrubOutputPath() (string, error) {
 // relativeToRoot turns a path below the alternate root back into the absolute
 // path the running system uses.
 func (a *App) relativeToRoot(path string) string {
-	root := strings.TrimSuffix(a.Root, "/")
-	if root == "" {
-		return path
-	}
-	return strings.TrimPrefix(path, root)
+	return stateeval.RelativeToRoot(a.Root, path)
 }

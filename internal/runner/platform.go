@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 func (a *App) usesYum() bool {
@@ -35,14 +36,7 @@ func (a *App) networkBackend() string {
 }
 
 func (a *App) explicitNetworkBackend() (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(a.Bundle.Platform.NetworkBackend)) {
-	case "networkmanager", "network-manager", "nm":
-		return "networkmanager", true
-	case "network", "network-scripts":
-		return "network", true
-	default:
-		return "", false
-	}
+	return stateeval.ExplicitNetworkBackend(a.Bundle.Platform.NetworkBackend)
 }
 
 func (a *App) detectIfcfgNetworkBackend() string {
