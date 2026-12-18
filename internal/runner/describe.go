@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 func (a *App) Describe() (string, error) {
@@ -442,17 +443,10 @@ func (a *App) appendNetworkEvolutionHints(lines []string) []string {
 		return append(lines, "NOTICE: previous network state lacks topology ownership; verify old interfaces, bond members and routes manually before a topology change")
 	}
 	var next networkTopology
-	var bindings []interfaceBinding
-	for i, name := range a.Machine.MgmtIfaces {
-		mac := ""
-		if i < len(a.Machine.MgmtMACs) {
-			mac = a.Machine.MgmtMACs[i]
-		}
-		bindings = append(bindings, interfaceBinding{Kind: "mgmt", Name: name, MAC: mac})
-	}
-	for _, item := range a.Machine.RDMA {
-		bindings = append(bindings, interfaceBinding{Kind: "rdma", Name: item.Name, MAC: item.MAC})
-	}
+	// The bindings are derived from the machine record, not from confirmed
+	// physical NICs: this comparison only reports that the recorded topology
+	// and the planned one differ.
+	bindings := stateeval.NonProbingBindings(a.Machine)
 	next = a.desiredNetworkTopology(bindings)
 	changedPhysical := false
 	changedBond := false

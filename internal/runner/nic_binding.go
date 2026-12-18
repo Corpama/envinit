@@ -12,6 +12,7 @@ import (
 
 	"envinit/internal/nicdetect"
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 type pendingInterfaceRename struct {
@@ -607,11 +608,16 @@ func (a *App) availableTempInterfaceName(idx int, reserved map[string]bool) stri
 }
 
 func (a *App) readMAC(iface string) (string, error) {
-	mac, ok := readSysfsInterfaceMAC(a.targetPath("/sys/class/net"), iface)
-	if !ok {
-		return "", fmt.Errorf("read mac for %s", iface)
-	}
-	return mac, nil
+	return stateeval.ReadMAC(hostSysfsMACReader{}, a.Root, iface)
+}
+
+// hostSysfsMACReader is the live implementation of the sysfs MAC capability of
+// internal/stateeval. Which attributes to consult, and in which order, stays
+// in readSysfsInterfaceMAC.
+type hostSysfsMACReader struct{}
+
+func (hostSysfsMACReader) InterfaceMAC(netDir string, name string) (string, bool) {
+	return readSysfsInterfaceMAC(netDir, name)
 }
 
 func (a *App) netDeviceByMAC() (map[string]netDevice, error) {
@@ -941,12 +947,14 @@ func netDeviceAutoOrderScore(device netDevice) int {
 }
 
 func readOptionalTrim(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
+	return stateeval.ReadOptionalTrim(hostFileReader{}, path)
 }
+
+// hostFileReader is the live implementation of the file capability of
+// internal/stateeval. It only reads.
+type hostFileReader struct{}
+
+func (hostFileReader) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
 
 func readOptionalInt(path string) (int, bool) {
 	raw := readOptionalTrim(path)
