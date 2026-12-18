@@ -154,35 +154,49 @@ func (a *App) networkTransactionFingerprint() (string, error) {
 	return stateeval.NetworkTransactionFingerprint(a.Bundle, a.fingerprintSource())
 }
 
+// networkStateSource is the live stateeval.NetworkStateSource: it reads the two
+// state files below the alternate root, exactly once each, in the order
+// stateeval asks for them.
+//
+// The classification is the one beginNetworkTransaction used before the read
+// moved: only os.IsNotExist is "absent", every other read failure is
+// "unreadable" and is returned to the caller verbatim.
+type networkStateSource struct{ app *App }
+
+var _ stateeval.NetworkStateSource = networkStateSource{}
+
+func (s networkStateSource) NetworkTransactionContent() stateeval.Result {
+	return s.read(networkTransactionFile)
+}
+
+func (s networkStateSource) NetworkManifestContent() stateeval.Result {
+	return s.read(networkManifestFile)
+}
+
+func (s networkStateSource) read(systemPath string) stateeval.Result {
+	data, err := os.ReadFile(s.app.targetPath(systemPath))
+	switch {
+	case err == nil:
+		return stateeval.Result{Outcome: stateeval.OutcomeOK, Data: data}
+	case os.IsNotExist(err):
+		return stateeval.Result{Outcome: stateeval.OutcomeAbsent}
+	default:
+		return stateeval.Result{Outcome: stateeval.OutcomeUnreadable, Err: err}
+	}
+}
+
 func (a *App) beginNetworkTransaction() error {
 	fingerprint, err := a.networkTransactionFingerprint()
 	if err != nil {
 		return err
 	}
-	tx := &networkTransaction{Version: 1, Fingerprint: fingerprint, Phase: "prepared", Writes: map[string]string{}, Retired: map[string]bool{}}
-	data, err := os.ReadFile(a.targetPath(networkTransactionFile))
-	if err == nil {
-		if err := json.Unmarshal(data, tx); err != nil {
-			return fmt.Errorf("read network transaction: %w", err)
-		}
-		if tx.Version != 1 || tx.Fingerprint != fingerprint {
-			return fmt.Errorf("unfinished network transaction has a different configuration; resume its original inventory/bundle before changing targets (%s)", networkTransactionFile)
-		}
-		a.logf("resume network transaction: %s", tx.Phase)
-	} else if !os.IsNotExist(err) {
+	tx, origin, err := stateeval.LoadPreviousNetworkState(networkStateSource{app: a}, fingerprint)
+	if err != nil {
 		return err
+	}
+	if origin == stateeval.NetworkStateFromTransaction {
+		a.logf("resume network transaction: %s", tx.Phase)
 	} else {
-		data, err = os.ReadFile(a.targetPath(networkManifestFile))
-		if err == nil {
-			if err := json.Unmarshal(data, &tx.Old); err != nil {
-				return err
-			}
-			if tx.Old.Version != 1 && tx.Old.Version != 2 {
-				return fmt.Errorf("unsupported network manifest version %d", tx.Old.Version)
-			}
-		} else if !os.IsNotExist(err) {
-			return err
-		}
 		a.adoptDeferredNetworkRecord(tx)
 	}
 	if tx.Writes == nil {
