@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 func renderMgmtNetplan(machine spec.MachineConfig) string {
@@ -83,15 +84,15 @@ func renderRDMANetplan(item spec.RDMAConfig, mtu int) string {
 }
 
 func ifcfgPath(iface string) string {
-	return filepath.Join(networkScriptsDir, "ifcfg-"+iface)
+	return stateeval.IfcfgPath(iface)
 }
 
 func ifcfgRoutePath(iface string) string {
-	return filepath.Join(networkScriptsDir, "route-"+iface)
+	return stateeval.IfcfgRoutePath(iface)
 }
 
 func ifcfgRulePath(iface string) string {
-	return filepath.Join(networkScriptsDir, "rule-"+iface)
+	return stateeval.IfcfgRulePath(iface)
 }
 
 func (a *App) writeIfcfgNetworkFiles() error {
@@ -519,20 +520,7 @@ func (a *App) ensureSysctlSettings() error {
 }
 
 func parseSysctlLine(line string) (string, string, bool) {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-		return "", "", false
-	}
-	parts := strings.SplitN(trimmed, "=", 2)
-	if len(parts) != 2 {
-		return "", "", false
-	}
-	key := strings.TrimSpace(parts[0])
-	value := strings.TrimSpace(parts[1])
-	if key == "" {
-		return "", "", false
-	}
-	return key, value, true
+	return stateeval.ParseSysctlLine(line)
 }
 
 func parseMlxConfigValues(output string, key string) (string, string) {

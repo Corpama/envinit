@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"envinit/internal/spec"
+	"envinit/internal/stateeval"
 )
 
 // Retire only files whose exact content is still the version written by us.
@@ -417,20 +418,5 @@ func containsTokenSubsequenceLine(output, wanted string) bool {
 }
 
 func ownedNetworkPath(p string) bool {
-	if p != filepath.Clean(p) {
-		return false
-	}
-	dir, base := filepath.Dir(p), filepath.Base(p)
-	switch dir {
-	case netplanDir:
-		return strings.HasPrefix(base, "00-kunlun-") || strings.HasPrefix(base, "10-kunlun-")
-	case networkScriptsDir:
-		return strings.HasPrefix(base, "ifcfg-") || strings.HasPrefix(base, "route-") || strings.HasPrefix(base, "rule-")
-	case localSbinDir:
-		return strings.HasPrefix(base, "kunlun-config_rt_") && strings.HasSuffix(base, ".sh")
-	case routeDir:
-		return strings.HasPrefix(base, "config_rt_") && strings.HasSuffix(base, ".sh")
-	default:
-		return p == nmDispatcherFile
-	}
+	return stateeval.OwnedNetworkPath(p)
 }

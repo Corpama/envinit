@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"envinit/internal/stateeval"
 )
 
-func normalizedSysctlValue(value string) string { return strings.Join(strings.Fields(value), " ") }
+func normalizedSysctlValue(value string) string { return stateeval.NormalizedSysctlValue(value) }
 
 func (a *App) readSysctlState(path string, value any) error {
 	data, err := os.ReadFile(a.targetPath(path))
@@ -26,11 +28,7 @@ func (a *App) readSysctlState(path string, value any) error {
 }
 
 func sysctlInterface(key string) string {
-	parts := strings.Split(key, ".")
-	if len(parts) == 5 && parts[0] == "net" && (parts[1] == "ipv4" || parts[1] == "ipv6") && parts[2] == "conf" {
-		return parts[3]
-	}
-	return ""
+	return stateeval.SysctlInterface(key)
 }
 
 func (a *App) sysctlIdentity(key string) string {
