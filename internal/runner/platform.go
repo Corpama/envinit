@@ -1,38 +1,41 @@
 package runner
 
 import (
-	"fmt"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"envinit/internal/spec"
 	"envinit/internal/stateeval"
 )
 
+// liveBackendQuery is the live stateeval.BackendSystemQuery: it resolves
+// executables on PATH and asks systemd whether a service is active. Both are
+// read-only queries; nothing here starts, stops or reconfigures a service.
+type liveBackendQuery struct{}
+
+func (liveBackendQuery) CommandAvailable(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+func (liveBackendQuery) ServiceIsActive(service string) bool {
+	return exec.Command("systemctl", "is-active", "--quiet", service).Run() == nil
+}
+
 func (a *App) usesYum() bool {
 	return strings.EqualFold(strings.TrimSpace(a.Bundle.Platform.PackageManager), "yum")
 }
 
 func (a *App) usesNetworkManager() bool {
-	return a.networkBackend() == "networkmanager"
+	return stateeval.UsesNetworkManager(liveBackendQuery{}, a.Bundle.Platform.NetworkBackend)
 }
 
 func (a *App) usesIfcfgNetwork() bool {
-	backend := a.networkBackend()
-	return backend == "networkmanager" || backend == "network"
+	return stateeval.UsesIfcfgNetwork(liveBackendQuery{}, a.Bundle.Platform.NetworkBackend)
 }
 
 func (a *App) networkBackend() string {
-	if backend, ok := a.explicitNetworkBackend(); ok {
-		return backend
-	}
-	switch strings.ToLower(strings.TrimSpace(a.Bundle.Platform.NetworkBackend)) {
-	case "auto", "ifcfg":
-		return a.detectIfcfgNetworkBackend()
-	default:
-		return ""
-	}
+	return stateeval.NetworkBackend(liveBackendQuery{}, a.Bundle.Platform.NetworkBackend)
 }
 
 func (a *App) explicitNetworkBackend() (string, bool) {
@@ -40,23 +43,11 @@ func (a *App) explicitNetworkBackend() (string, bool) {
 }
 
 func (a *App) detectIfcfgNetworkBackend() string {
-	if serviceActive("network") {
-		return "network"
-	}
-	if serviceActive("NetworkManager") {
-		return "networkmanager"
-	}
-	if _, err := exec.LookPath("nmcli"); err == nil {
-		return "networkmanager"
-	}
-	return "networkmanager"
+	return stateeval.DetectIfcfgNetworkBackend(liveBackendQuery{})
 }
 
 func serviceActive(service string) bool {
-	if _, err := exec.LookPath("systemctl"); err != nil {
-		return false
-	}
-	return exec.Command("systemctl", "is-active", "--quiet", service).Run() == nil
+	return stateeval.ServiceActive(liveBackendQuery{}, service)
 }
 
 func (a *App) ensureExplicitNetworkBackendService() error {
@@ -131,9 +122,5 @@ func (a *App) offlineRepoConfig() spec.OfflineAPTConfig {
 }
 
 func (a *App) routeScriptPath(iface string) string {
-	name := fmt.Sprintf("config_rt_%s.sh", iface)
-	if a.usesIfcfgNetwork() {
-		return filepath.Join(localSbinDir, "kunlun-"+name)
-	}
-	return filepath.Join(routeDir, name)
+	return stateeval.RouteScriptPath(liveBackendQuery{}, a.Bundle.Platform.NetworkBackend, iface)
 }

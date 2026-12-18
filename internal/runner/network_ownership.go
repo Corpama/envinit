@@ -36,20 +36,7 @@ func (a *App) reconcileNetworkFiles() error {
 	if a.networkTransaction != nil {
 		old = a.networkTransaction.Old
 	}
-	paths := []string{}
-	if a.usesIfcfgNetwork() {
-		paths = append(paths, a.ifcfgBackupTargets()...)
-		if a.usesNetworkManager() && a.Bundle.RDMAConfigureIPRoute() {
-			paths = append(paths, nmDispatcherFile)
-		}
-	} else {
-		paths = append(paths, a.netplanBackupTargets()...)
-	}
-	if a.Bundle.RDMAConfigureIPRoute() {
-		for _, item := range a.Machine.RDMA {
-			paths = append(paths, a.routeScriptPath(item.Name))
-		}
-	}
+	paths := a.plannedOwnedNetworkPaths()
 	next := networkManifest{Version: 1, Files: map[string]string{}, Roles: map[string]string{}, Runtime: map[string]ownedRouteObject{}}
 	if a.Bundle.RDMAConfigureIPRoute() {
 		for _, item := range a.Machine.RDMA {
@@ -66,11 +53,12 @@ func (a *App) reconcileNetworkFiles() error {
 	for _, iface := range a.Machine.MgmtIfaces {
 		mgmtPaths[ifcfgPath(iface)] = true
 	}
+	contents, err := a.readPlannedOwnedPaths(paths)
+	if err != nil {
+		return err
+	}
 	for _, p := range paths {
-		data, err := os.ReadFile(a.targetPath(p))
-		if err != nil {
-			return err
-		}
+		data := contents[p]
 		h := sha256.Sum256(data)
 		next.Files[p] = hex.EncodeToString(h[:])
 		next.Roles[p] = "rdma"
@@ -159,6 +147,45 @@ func (a *App) reconcileNetworkFiles() error {
 		return err
 	}
 	return atomicWriteFile(manifestPath, append(data, '\n'), 0o600)
+}
+
+// plannedOwnedNetworkPaths resolves the backend decisions and the backup
+// target lists this run needs and hands them to internal/stateeval, which owns
+// the judgement of which network files a run claims ownership of. The
+// resolution order matches the inline code this replaced: the NetworkManager
+// probe only runs when the ifcfg branch is taken.
+func (a *App) plannedOwnedNetworkPaths() []string {
+	usesIfcfg := a.usesIfcfgNetwork()
+	in := stateeval.PlannedOwnedPathsInput{
+		UsesIfcfgNetwork:     usesIfcfg,
+		RDMAConfigureIPRoute: a.Bundle.RDMAConfigureIPRoute(),
+		IfcfgTargets:         a.ifcfgBackupTargets(),
+		NetplanTargets:       a.netplanBackupTargets(),
+	}
+	if usesIfcfg {
+		in.UsesNetworkManager = a.usesNetworkManager()
+	}
+	if a.Bundle.RDMAConfigureIPRoute() {
+		for _, item := range a.Machine.RDMA {
+			in.RouteScriptPaths = append(in.RouteScriptPaths, a.routeScriptPath(item.Name))
+		}
+	}
+	return stateeval.PlannedOwnedPaths(in)
+}
+
+// plannedPathReader is the live stateeval.PlannedPathReader: it reads a planned
+// owned path below this run's alternate root and reports the raw read error,
+// because a planned path that cannot be read aborts reconciliation.
+type plannedPathReader struct {
+	app *App
+}
+
+func (p plannedPathReader) ReadPlannedPath(path string) ([]byte, error) {
+	return os.ReadFile(p.app.targetPath(path))
+}
+
+func (a *App) readPlannedOwnedPaths(paths []string) (map[string][]byte, error) {
+	return stateeval.ReadPlannedOwnedPaths(plannedPathReader{app: a}, paths)
 }
 
 func ownedRouteKey(item ownedRouteObject) string {

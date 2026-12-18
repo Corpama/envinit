@@ -2,9 +2,9 @@ package runner
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
+
+	"envinit/internal/stateeval"
 )
 
 func (a *App) ensureInterfacesReady() error {
@@ -33,7 +33,5 @@ func (a *App) missingPlannedInterfaces() []string {
 }
 
 func (a *App) interfaceExists(iface string) bool {
-	path := a.targetPath(filepath.Join("/sys/class/net", iface))
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
+	return stateeval.InterfaceExists(liveSysfsObserver{}, a.Root, iface)
 }

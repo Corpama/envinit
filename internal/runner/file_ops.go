@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"envinit/internal/spec"
 	"envinit/internal/stateeval"
 	"path/filepath"
 )
@@ -31,70 +30,57 @@ func resolveTargetPath(root string, systemPath string) string {
 	return stateeval.ResolveTargetPath(root, systemPath)
 }
 
-func localInterfaceIndex(root string) (map[string]string, []string, error) {
-	dir := resolveTargetPath(root, "/sys/class/net")
-	entries, err := os.ReadDir(dir)
+// liveSysfsObserver is the live stateeval.SysfsObserver: it reads sysfs with
+// os and never writes, probes or renames anything.
+type liveSysfsObserver struct{}
+
+func (liveSysfsObserver) ReadDir(path string) stateeval.Result {
+	entries, err := os.ReadDir(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return map[string]string{}, nil, nil
+			return stateeval.Result{Outcome: stateeval.OutcomeAbsent}
 		}
-		return nil, nil, fmt.Errorf("read %s: %w", dir, err)
+		return stateeval.Result{Outcome: stateeval.OutcomeUnreadable, Err: err}
 	}
-	ifaceByMAC := map[string]string{}
-	localMACs := make([]string, 0, len(entries))
+	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		name := entry.Name()
-		// Do not let a bond/team/bridge runtime MAC shadow the permanent MAC
-		// of one of its physical members during machine resolution.
-		if aggregateInterface(dir, name) {
-			continue
-		}
-		mac, ok := readSysfsInterfaceMAC(dir, name)
-		if !ok {
-			continue
-		}
-		if mac == "" {
-			continue
-		}
-		ifaceByMAC[mac] = name
-		localMACs = append(localMACs, mac)
+		names = append(names, entry.Name())
 	}
-	sort.Strings(localMACs)
-	return ifaceByMAC, localMACs, nil
+	return stateeval.Result{Outcome: stateeval.OutcomeOK, Names: names}
+}
+
+func (liveSysfsObserver) ReadFile(path string) stateeval.Result {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return stateeval.Result{Outcome: stateeval.OutcomeAbsent}
+		}
+		return stateeval.Result{Outcome: stateeval.OutcomeUnreadable, Err: err}
+	}
+	return stateeval.Result{Outcome: stateeval.OutcomeOK, Data: data}
+}
+
+func (liveSysfsObserver) Stat(path string) stateeval.SysfsPathKind {
+	info, err := os.Stat(path)
+	if err != nil {
+		return stateeval.SysfsMissing
+	}
+	if info.IsDir() {
+		return stateeval.SysfsDirectory
+	}
+	return stateeval.SysfsExisting
+}
+
+func localInterfaceIndex(root string) (map[string]string, []string, error) {
+	return stateeval.LocalInterfaceIndex(liveSysfsObserver{}, root)
 }
 
 func aggregateInterface(netDir, name string) bool {
-	for _, marker := range []string{"bonding", "bridge", "team"} {
-		if _, err := os.Stat(filepath.Join(netDir, name, marker)); err == nil {
-			return true
-		}
-	}
-	return false
+	return stateeval.AggregateInterface(liveSysfsObserver{}, netDir, name)
 }
 
-// A bond can propagate its runtime MAC to every enslaved physical interface.
-// perm_address remains the stable identity of the physical NIC.
 func readSysfsInterfaceMAC(netDir, name string) (string, bool) {
-	// For an enslaved NIC, bonding exposes the original hardware address at
-	// /sys/class/net/<slave>/bonding_slave/perm_hwaddr. The ordinary address
-	// file may instead expose the bond's runtime MAC.
-	permHWAddr := filepath.Join(netDir, name, "bonding_slave", "perm_hwaddr")
-	if data, err := os.ReadFile(permHWAddr); err == nil {
-		if mac, err := spec.NormalizeMAC(strings.TrimSpace(string(data))); err == nil && mac != "" {
-			return mac, true
-		}
-	}
-	for _, filename := range []string{"perm_address", "address"} {
-		data, err := os.ReadFile(filepath.Join(netDir, name, filename))
-		if err != nil {
-			continue
-		}
-		mac, err := spec.NormalizeMAC(strings.TrimSpace(string(data)))
-		if err == nil && mac != "" {
-			return mac, true
-		}
-	}
-	return "", false
+	return stateeval.ReadSysfsInterfaceMAC(liveSysfsObserver{}, netDir, name)
 }
 
 func (a *App) disableExistingNetplan() error {
