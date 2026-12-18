@@ -228,6 +228,12 @@ type Defaults struct {
 	// NetworkWorkerTimeoutSeconds bounds how long the foreground waits for the
 	// detached network worker. Zero means "use the default".
 	NetworkWorkerTimeoutSeconds *int `json:"network_worker_timeout_seconds,omitempty"`
+	// NetworkVerification selects how strictly post-change network convergence
+	// is verified. Empty means "enforce".
+	NetworkVerification string `json:"network_verification,omitempty"`
+	// NetworkOwnership selects how strictly pre-existing network files are
+	// guarded. Empty means "warn".
+	NetworkOwnership string `json:"network_ownership,omitempty"`
 }
 
 const (
@@ -255,6 +261,26 @@ func (d Defaults) EffectiveNetworkWorkerTimeoutSeconds() int {
 		return defaultNetworkWorkerTimeoutSeconds
 	}
 	return *d.NetworkWorkerTimeoutSeconds
+}
+
+// EffectiveNetworkVerification returns the configured post-change network
+// convergence verification mode. Empty means "enforce".
+func (d Defaults) EffectiveNetworkVerification() string {
+	value := strings.TrimSpace(strings.ToLower(d.NetworkVerification))
+	if value == "" {
+		return NetworkVerificationEnforce
+	}
+	return value
+}
+
+// EffectiveNetworkOwnership returns the configured ownership guard mode for
+// pre-existing network files. Empty means "warn".
+func (d Defaults) EffectiveNetworkOwnership() string {
+	value := strings.TrimSpace(strings.ToLower(d.NetworkOwnership))
+	if value == "" {
+		return NetworkOwnershipWarn
+	}
+	return value
 }
 
 type RDMAGatewayProbeConfig struct {
@@ -286,6 +312,17 @@ const (
 	RDMAModeFull      = "full"
 	RDMAModeNamesOnly = "names_only"
 	RDMAModeOff       = "off"
+)
+
+const (
+	NetworkVerificationEnforce = "enforce"
+	NetworkVerificationWarn    = "warn"
+	NetworkVerificationOff     = "off"
+)
+
+const (
+	NetworkOwnershipEnforce = "enforce"
+	NetworkOwnershipWarn    = "warn"
 )
 
 type PlatformOptions struct {
@@ -1002,6 +1039,16 @@ func (b Bundle) Validate() error {
 	}
 	if seconds := b.Defaults.EffectiveNetworkWorkerTimeoutSeconds(); seconds < minNetworkWorkerTimeoutSeconds || seconds > maxNetworkWorkerTimeoutSeconds {
 		return fmt.Errorf("defaults.network_worker_timeout_seconds must be between %d and %d", minNetworkWorkerTimeoutSeconds, maxNetworkWorkerTimeoutSeconds)
+	}
+	switch b.Defaults.EffectiveNetworkVerification() {
+	case NetworkVerificationEnforce, NetworkVerificationWarn, NetworkVerificationOff:
+	default:
+		return fmt.Errorf("defaults.network_verification %q is not supported; use enforce, warn, or off", b.Defaults.NetworkVerification)
+	}
+	switch b.Defaults.EffectiveNetworkOwnership() {
+	case NetworkOwnershipEnforce, NetworkOwnershipWarn:
+	default:
+		return fmt.Errorf("defaults.network_ownership %q is not supported; use enforce or warn", b.Defaults.NetworkOwnership)
 	}
 	switch normalizeRDMAMode(b.Defaults.RDMAMode) {
 	case RDMAModeFull, RDMAModeNamesOnly, RDMAModeOff:

@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+
+	"envinit/internal/spec"
 )
 
 const networkTransactionFile = "/var/lib/envinit/network-transaction.json"
@@ -19,13 +21,19 @@ const networkManifestFile = "/var/lib/envinit/network-files.json"
 // live configuration have been verified. Writes are journaled BEFORE replacing
 // files, including when a process dies between rename(2) and saving progress.
 type networkTransaction struct {
-	Version      int               `json:"version"`
-	Fingerprint  string            `json:"fingerprint"`
-	Phase        string            `json:"phase"`
-	Old          networkManifest   `json:"old"`
-	Next         *networkManifest  `json:"next,omitempty"`
-	Writes       map[string]string `json:"writes"`
-	Retired      map[string]bool   `json:"retired"`
+	Version     int               `json:"version"`
+	Fingerprint string            `json:"fingerprint"`
+	Phase       string            `json:"phase"`
+	Old         networkManifest   `json:"old"`
+	Next        *networkManifest  `json:"next,omitempty"`
+	Writes      map[string]string `json:"writes"`
+	Retired     map[string]bool   `json:"retired"`
+	// Adopted records pre-existing files this transaction takes over because
+	// defaults.network_ownership=warn: path -> digest of the content found on
+	// disk before envinit replaced it. It is deliberately NOT part of
+	// Old.Files: seeding Old.Files on a fresh machine would make
+	// beginNetworkTransaction start a legacy topology migration.
+	Adopted      map[string]string `json:"adopted,omitempty"`
 	Topology     networkTopology   `json:"topology"`
 	PlannedFiles map[string]string `json:"planned_files,omitempty"`
 	RestoreFiles map[string]string `json:"restore_files,omitempty"`
@@ -217,6 +225,9 @@ func (a *App) beginNetworkTransaction() error {
 	if tx.Retired == nil {
 		tx.Retired = map[string]bool{}
 	}
+	if tx.Adopted == nil {
+		tx.Adopted = map[string]string{}
+	}
 	switch tx.Phase {
 	case "prepared", "retired", "files-written", "awaiting-runtime":
 	default:
@@ -241,8 +252,11 @@ func (a *App) beginNetworkTransaction() error {
 			return err
 		}
 		actual := contentDigest(data)
-		if actual != digest && actual != tx.Writes[path] && actual != tx.PlannedFiles[path] {
-			return fmt.Errorf("network file %s has external edits; review before changing network", path)
+		if actual != digest && actual != tx.Writes[path] && actual != tx.PlannedFiles[path] && actual != tx.Adopted[path] {
+			if a.Bundle.Defaults.EffectiveNetworkOwnership() == spec.NetworkOwnershipEnforce {
+				return fmt.Errorf("network file %s has external edits; review before changing network", path)
+			}
+			a.logf("warning: network file %s has external edits; the current content is backed up before envinit replaces it", path)
 		}
 	}
 	for path, digest := range tx.Writes {
@@ -257,8 +271,11 @@ func (a *App) beginNetworkTransaction() error {
 			return err
 		}
 		actual := contentDigest(data)
-		if actual != digest && actual != tx.Old.Files[path] && actual != tx.PlannedFiles[path] {
-			return fmt.Errorf("pending network file %s has external edits", path)
+		if actual != digest && actual != tx.Old.Files[path] && actual != tx.PlannedFiles[path] && actual != tx.Adopted[path] {
+			if a.Bundle.Defaults.EffectiveNetworkOwnership() == spec.NetworkOwnershipEnforce {
+				return fmt.Errorf("pending network file %s has external edits", path)
+			}
+			a.logf("warning: pending network file %s has external edits; the current content is backed up before envinit replaces it", path)
 		}
 	}
 	if tx.Old.Version == 1 && len(tx.Old.Topology.Links) == 0 && len(tx.Old.Files) != 0 {
@@ -280,7 +297,10 @@ func (a *App) journalNetworkWrite(path string, data []byte) error {
 	if tx.Old.Files[path] == "" && tx.Writes[path] == "" {
 		existing, err := os.ReadFile(a.targetPath(path))
 		if err == nil && contentDigest(existing) != contentDigest(data) {
-			return fmt.Errorf("network target %s exists without ownership; review before replacement", path)
+			if a.Bundle.Defaults.EffectiveNetworkOwnership() == spec.NetworkOwnershipEnforce {
+				return fmt.Errorf("network target %s exists without ownership; review before replacement", path)
+			}
+			a.adoptUnownedNetworkFile(tx, path, existing)
 		}
 		if err != nil && !os.IsNotExist(err) {
 			return err
@@ -288,6 +308,22 @@ func (a *App) journalNetworkWrite(path string, data []byte) error {
 	}
 	tx.Writes[path] = contentDigest(data)
 	return a.saveNetworkTransaction()
+}
+
+// adoptUnownedNetworkFile records the content found on an unowned target so a
+// resumed transaction accepts it, and reports the takeover. The file is not
+// written here: writeManagedFile backs the existing content up before it
+// replaces the file.
+func (a *App) adoptUnownedNetworkFile(tx *networkTransaction, path string, existing []byte) {
+	if tx.Adopted == nil {
+		tx.Adopted = map[string]string{}
+	}
+	digest := contentDigest(existing)
+	if tx.Adopted[path] == digest {
+		return
+	}
+	tx.Adopted[path] = digest
+	a.logf("warning: adopting unowned network file %s (sha256=%s); the previous content is backed up before envinit replaces it", path, digest[:12])
 }
 
 func (a *App) finishNetworkTransaction() error {
@@ -300,10 +336,7 @@ func (a *App) finishNetworkTransaction() error {
 	}
 	immediate := a.Bundle.ApplyNetworkImmediately()
 	if immediate {
-		if err := a.verifyNetworkTopology(tx.Topology); err != nil {
-			return err
-		}
-		if err := a.verifyRetiredNetworkTopology(tx.Topology); err != nil {
+		if err := a.verifyNetworkConvergence(tx.Topology); err != nil {
 			return err
 		}
 	}
@@ -401,7 +434,10 @@ func (a *App) preflightNetworkFiles(bindings []interfaceBinding) error {
 			return err
 		}
 		if err == nil && tx.Old.Files[path] == "" && tx.Writes[path] == "" && contentDigest(data) != digest {
-			return fmt.Errorf("network target %s exists without ownership; review before replacement", path)
+			if a.Bundle.Defaults.EffectiveNetworkOwnership() == spec.NetworkOwnershipEnforce {
+				return fmt.Errorf("network target %s exists without ownership; review before replacement", path)
+			}
+			a.adoptUnownedNetworkFile(tx, path, data)
 		}
 		tx.PlannedFiles[path] = digest
 		a.logf("network plan: ensure %s sha256=%s", path, digest[:12])

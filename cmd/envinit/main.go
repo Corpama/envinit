@@ -19,6 +19,7 @@ import (
 	"envinit/internal/runner"
 	"envinit/internal/spec"
 	"envinit/internal/startup"
+	"envinit/internal/status"
 )
 
 var releaseVersion = "development"
@@ -98,6 +99,10 @@ func main() {
 		fail(runDiscover(os.Args[2:]))
 	case "prune-backups":
 		fail(runPruneBackups(os.Args[2:]))
+	case "status":
+		os.Exit(runStatus(os.Args[2:]))
+	case "reset-state":
+		os.Exit(runner.RunResetState(os.Args[2:], os.Stdout, os.Stderr))
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -486,16 +491,15 @@ func checkStageExplicitlyRequestsXCCL(raw string) bool {
 // a constructor so the usage text can be generated from the real flags instead
 // of a hand-maintained copy that drifts.
 type runOptions struct {
-	inventoryPath  string
-	bundlePath     string
-	host           string
-	sheet          string
-	stagesRaw      string
-	restart        bool
-	rerunRecorded  bool
-	abandonNetwork bool
-	confirmAll     bool
-	plainPlan      bool
+	inventoryPath string
+	bundlePath    string
+	host          string
+	sheet         string
+	stagesRaw     string
+	restart       bool
+	rerunRecorded bool
+	confirmAll    bool
+	plainPlan     bool
 }
 
 func newRunFlagSet(name string) (*flag.FlagSet, *runOptions) {
@@ -508,7 +512,6 @@ func newRunFlagSet(name string) (*flag.FlagSet, *runOptions) {
 	fs.StringVar(&opts.stagesRaw, "stages", "all", "Stages to run, separated by commas, semicolons, pipes, or spaces: all,"+strings.Join(runner.StageNames(), ","))
 	fs.BoolVar(&opts.restart, "restart", false, "Clear saved apply progress and recorded operations, then rerun all stages from the beginning")
 	fs.BoolVar(&opts.rerunRecorded, "rerun-recorded", false, "Ignore earlier successful operation records and execute those operations again")
-	fs.BoolVar(&opts.abandonNetwork, "abandon-network-change", false, "Discard an unfinished network change (restore suspended files, clear markers) so a new configuration can be applied")
 	fs.BoolVar(&opts.confirmAll, "confirm-all", false, "Answer yes to every confirmation prompt (power actions) for unattended runs; without it an unavailable terminal is an error")
 	fs.BoolVar(&opts.plainPlan, "plain", false, "Print plan as plain text instead of opening the interactive plan preview")
 	fs.SetOutput(os.Stderr)
@@ -530,6 +533,18 @@ func run(dryRun bool, args []string) error {
 	}
 	if strings.TrimSpace(opts.bundlePath) == "" {
 		return asConfigError(fmt.Errorf("--bundle is required"))
+	}
+	// plan is a read-only rehearsal: it never reads apply progress or recorded
+	// operations, and it never touches an unfinished network change. A
+	// state-changing recovery flag under plan could therefore only be parsed and
+	// then silently dropped, which makes an operator believe the rehearsal
+	// covered that path. Fail loudly instead.
+	// This check deliberately runs before loadPlanningForExecution, and so
+	// before the --restart checks further down: a flag that can never take effect
+	// does not need a loadable bundle/inventory to be rejected, and rejecting it
+	// early keeps a typo from being masked by an unrelated load error.
+	if dryRun && opts.rerunRecorded {
+		return asConfigError(fmt.Errorf("--rerun-recorded is supported only by apply, not plan"))
 	}
 
 	b, records, planningAdvisories, err := loadPlanningForExecution(args, opts.bundlePath, opts.inventoryPath, opts.sheet)
@@ -563,7 +578,6 @@ func run(dryRun bool, args []string) error {
 	app.ResumeApply = !dryRun && stages["all"]
 	app.ResetApplyProgress = !dryRun && opts.restart
 	app.RerunRecorded = !dryRun && opts.rerunRecorded
-	app.AbandonNetworkChange = !dryRun && opts.abandonNetwork
 	app.ConfirmAll = !dryRun && opts.confirmAll
 	interactivePlan := dryRun && !opts.plainPlan && stdinIsTerminal() && stdoutIsTerminal()
 	if interactivePlan {
@@ -1097,6 +1111,16 @@ func commandSpecs() []commandSpec {
 			summary: "Remove the oldest backup sets under defaults.backup_root and keep the newest --keep entries",
 			flags:   func() *flag.FlagSet { fs, _ := newPruneFlagSet(); return fs },
 		},
+		{
+			name:    "status",
+			summary: "Read-only diagnosis: which state blocks apply, whether recorded fingerprints still match, and what clears each item",
+			flags:   func() *flag.FlagSet { fs, _ := newStatusFlagSet(); return fs },
+		},
+		{
+			name:    "reset-state",
+			summary: "Clear specific envinit state gates; prints the plan, then executes with no confirmation (use --dry-run to preview)",
+			flags:   func() *flag.FlagSet { return runner.NewResetStateFlagSet() },
+		},
 	}
 }
 
@@ -1119,4 +1143,79 @@ func usage() {
 	b.WriteString("\nExit codes:\n  0 success (including --help)   1 stage failure   2 configuration error   3 user canceled   4 manual intervention required\n")
 	b.WriteString("\nEvery command accepts --help and prints its own flags.\n")
 	fmt.Fprint(os.Stderr, b.String())
+}
+
+// statusOptions holds the parsed `env_init status` command line. status is
+// strictly read-only, so it deliberately exposes no --stages, no --restart, no
+// --rerun-recorded and no recovery flag of any kind.
+type statusOptions struct {
+	inventoryPath string
+	bundlePath    string
+	host          string
+	sheet         string
+	root          string
+	json          bool
+	strict        bool
+}
+
+func newStatusFlagSet() (*flag.FlagSet, *statusOptions) {
+	fs := flag.NewFlagSet("env_init status", flag.ContinueOnError)
+	opts := &statusOptions{}
+	fs.StringVar(&opts.inventoryPath, "inventory", "", "Path to the inventory file (.csv/.tsv/.txt/.xlsx); needed to recompute the current configuration fingerprint")
+	fs.StringVar(&opts.bundlePath, "bundle", "", "Path to the offline installation bundle JSON; needed to recompute the current configuration fingerprint")
+	fs.StringVar(&opts.host, "host", "", "hostname/mgmt_ip from the inventory (legacy host_id is accepted); auto-detect the current machine when omitted")
+	fs.StringVar(&opts.sheet, "sheet", "", "Worksheet name for .xlsx inventories, defaults to the first sheet")
+	fs.StringVar(&opts.root, "root", "/", "Observe the state directory of another filesystem root; lock occupancy is not determined under a non-default root")
+	fs.BoolVar(&opts.json, "json", false, "Emit a machine-readable JSON document instead of text")
+	fs.BoolVar(&opts.strict, "strict", false, "Exit 1 when any item is unknown, not only when something blocks")
+	return fs, opts
+}
+
+// runStatus returns the process exit code instead of calling os.Exit itself, so
+// the caller stays in control.
+//
+//	0  no blocking item
+//	1  at least one blocking item (or, with --strict, at least one unknown item)
+//	2  configuration error
+func runStatus(args []string) int {
+	fs, opts := newStatusFlagSet()
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		// Asking for usage text is a successful request, exactly like the main
+		// CLI treats flag.ErrHelp.
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return exitConfigError
+	}
+
+	report, err := status.Collect(status.Options{
+		InventoryPath: opts.inventoryPath,
+		BundlePath:    opts.bundlePath,
+		Host:          opts.host,
+		Sheet:         opts.sheet,
+		Root:          opts.root,
+		Strict:        opts.strict,
+		Version:       releaseVersion,
+	}, os.Stderr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		var cfg *status.ConfigError
+		if errors.As(err, &cfg) {
+			return exitConfigError
+		}
+		return exitStageFailure
+	}
+
+	if opts.json {
+		err = report.WriteJSON(os.Stdout)
+	} else {
+		err = report.WriteText(os.Stdout)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return exitConfigError
+	}
+	return report.ExitCode
 }

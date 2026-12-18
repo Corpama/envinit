@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const operationsDir = "/var/lib/envinit/operations"
@@ -95,6 +97,53 @@ func (a *App) loadOperationState(path, id string) (operationState, error) {
 	return state, nil
 }
 
+// recordedInputMatches reports whether the input persisted by an earlier run
+// proves it describes the very operation the current run is about to perform.
+//
+// An empty stored input never matches: such a record cannot prove anything, so
+// the caller must treat it as changed and rerun.
+//
+// The comparison normalizes insignificant whitespace first. The record is
+// written with json.MarshalIndent, which re-indents the stored raw input, and
+// json.Unmarshal into json.RawMessage preserves that indentation, so a plain
+// bytes.Equal against json.Marshal(op.Input) would report a change on every
+// single run for any composite input. json.Compact removes exactly that
+// insignificant whitespace and leaves string escaping untouched, so the two
+// forms stay comparable without loosening the comparison into a semantic one.
+//
+// Note that json.Marshal(nil) yields "null", so a nil current input and a
+// record whose stored input is "null" compare equal; a record that stored no
+// input at all (the field is omitted) is the empty case handled above.
+func recordedInputMatches(previous json.RawMessage, current []byte) bool {
+	if len(previous) == 0 {
+		return false
+	}
+	var stored bytes.Buffer
+	if err := json.Compact(&stored, previous); err != nil {
+		// An unreadable stored input cannot prove a match either.
+		return false
+	}
+	var now bytes.Buffer
+	if err := json.Compact(&now, current); err != nil {
+		return false
+	}
+	return bytes.Equal(stored.Bytes(), now.Bytes())
+}
+
+// truncateOperationInputForLog shortens a serialized input for the audit log.
+// It cuts on a rune boundary so the log never contains a broken UTF-8 sequence.
+func truncateOperationInputForLog(raw []byte) string {
+	const limit = 200
+	if len(raw) <= limit {
+		return string(raw)
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s... (%d bytes total)", raw[:cut], len(raw))
+}
+
 // executeRecordedOp records non-idempotent operations so a rerun knows whether
 // the last attempt succeeded, failed, or was interrupted. A successful record
 // skips the operation; a failed or interrupted record reruns it.
@@ -119,7 +168,30 @@ func (a *App) executeRecordedOp(op recordedOperation, run func() error) error {
 	}
 	previousOutcome := previous.outcome()
 
-	if previousOutcome == operationOutcomeSuccess && !op.AuditOnly {
+	// A record must prove it belongs to *this* run before it may suppress work:
+	// the skip decision below looks at the recorded status only, so a changed
+	// bundle would otherwise be silently skipped and leave stale configuration
+	// behind (docs/operation-record-fingerprint-bugfix.md §1).
+	//
+	// The persisted Input is compared instead of Fingerprint because Input is
+	// already stored, it stays meaningful for older records whose fingerprint is
+	// empty, and it lets the audit log below show what actually changed instead
+	// of two opaque hashes. Fingerprint keeps being written for compatibility.
+	inputChanged := previous.ID != "" &&
+		previousOutcome == operationOutcomeSuccess &&
+		!op.AuditOnly &&
+		!recordedInputMatches(previous.Input, data)
+	if inputChanged {
+		if len(previous.Input) == 0 {
+			a.logf("operation %s has a recorded success but no stored input; it cannot prove it matches this run; rerunning", op.ID)
+		} else {
+			a.logf("operation %s input changed since the recorded success; rerunning", op.ID)
+			a.logf("  recorded: %s", truncateOperationInputForLog(previous.Input))
+			a.logf("  current:  %s", truncateOperationInputForLog(data))
+		}
+	}
+
+	if previousOutcome == operationOutcomeSuccess && !op.AuditOnly && !inputChanged {
 		if a.RerunRecorded {
 			a.logf("operation %s succeeded earlier; --rerun-recorded forces a rerun", op.ID)
 		} else {

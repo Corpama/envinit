@@ -4140,3 +4140,138 @@ func mustWriteCommandLogStub(t *testing.T, binDir string, name string, logPath s
 		t.Fatalf("write %s stub: %v", name, err)
 	}
 }
+
+func ofaKernelTestApp(t *testing.T, cardModel string, osFamily string, dryRun bool) (*App, string, string) {
+	t.Helper()
+	const kernel = "5.10.0-test.ky11.x86_64"
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "uname"), []byte("#!/bin/sh\nprintf '"+kernel+"\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write uname stub: %v", err)
+	}
+	t.Setenv("PATH", binDir)
+	root := t.TempDir()
+	app := &App{
+		Root:    root,
+		DryRun:  dryRun,
+		Output:  ioDiscard{},
+		Machine: spec.MachineConfig{HostID: "node01"},
+		Bundle: spec.Bundle{
+			Platform: spec.PlatformConfig{OSFamily: osFamily},
+			XRE:      spec.XREConfig{CardModel: cardModel},
+		},
+	}
+	return app, root, kernel
+}
+
+func writeOfaKernelSource(t *testing.T, root string, kernel string) {
+	t.Helper()
+	dir := filepath.Join(root, "usr/src/ofa_kernel/x86_64", kernel)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir source: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Module.symvers"), []byte("0x0\tsymbol\n"), 0o644); err != nil {
+		t.Fatalf("write Module.symvers: %v", err)
+	}
+}
+
+func TestEnsureOfaKernelCompatSymlinkGates(t *testing.T) {
+	for _, tc := range []struct{ name, cardModel, osFamily string }{
+		{name: "p800", cardModel: "P800", osFamily: "kylin"},
+		{name: "ubuntu", cardModel: "P900", osFamily: "ubuntu"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, root, kernel := ofaKernelTestApp(t, tc.cardModel, tc.osFamily, false)
+			writeOfaKernelSource(t, root, kernel)
+			if err := app.ensureOfaKernelCompatSymlink(); err != nil {
+				t.Fatalf("gated symlink must not fail: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(root, "usr/src/ofa_kernel", kernel)); !os.IsNotExist(err) {
+				t.Fatalf("unexpected symlink for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestEnsureOfaKernelCompatSymlinkCreatesAndIsIdempotent(t *testing.T) {
+	app, root, kernel := ofaKernelTestApp(t, "P900", "kylin", false)
+	writeOfaKernelSource(t, root, kernel)
+	link := filepath.Join(root, "usr/src/ofa_kernel", kernel)
+	if err := app.ensureOfaKernelCompatSymlink(); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+	target, err := os.Readlink(link)
+	if err != nil {
+		t.Fatalf("readlink: %v", err)
+	}
+	if target != "x86_64/"+kernel {
+		t.Fatalf("symlink target = %q, want %q", target, "x86_64/"+kernel)
+	}
+	if err := app.ensureOfaKernelCompatSymlink(); err != nil {
+		t.Fatalf("second run must be idempotent: %v", err)
+	}
+	if target, err := os.Readlink(link); err != nil || target != "x86_64/"+kernel {
+		t.Fatalf("symlink changed on rerun: target=%q err=%v", target, err)
+	}
+}
+
+func TestEnsureOfaKernelCompatSymlinkSkipsWithoutSource(t *testing.T) {
+	app, root, kernel := ofaKernelTestApp(t, "P900", "kylin", false)
+	if err := app.ensureOfaKernelCompatSymlink(); err != nil {
+		t.Fatalf("missing source must not fail: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "usr/src/ofa_kernel", kernel)); !os.IsNotExist(err) {
+		t.Fatalf("created symlink without source: %v", err)
+	}
+}
+
+func TestEnsureOfaKernelCompatSymlinkDryRun(t *testing.T) {
+	app, root, kernel := ofaKernelTestApp(t, "P900", "kylin", true)
+	writeOfaKernelSource(t, root, kernel)
+	if err := app.ensureOfaKernelCompatSymlink(); err != nil {
+		t.Fatalf("dry run must not fail: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "usr/src/ofa_kernel", kernel)); !os.IsNotExist(err) {
+		t.Fatalf("dry run created a symlink: %v", err)
+	}
+}
+
+func TestEnsureOfaKernelCompatSymlinkKeepsForeignTarget(t *testing.T) {
+	app, root, kernel := ofaKernelTestApp(t, "P900", "kylin", false)
+	writeOfaKernelSource(t, root, kernel)
+	link := filepath.Join(root, "usr/src/ofa_kernel", kernel)
+	if err := os.MkdirAll(link, 0o755); err != nil {
+		t.Fatalf("mkdir foreign target: %v", err)
+	}
+	if err := app.ensureOfaKernelCompatSymlink(); err != nil {
+		t.Fatalf("existing target must not fail: %v", err)
+	}
+	info, err := os.Lstat(link)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("foreign target was replaced: info=%v err=%v", info, err)
+	}
+}
+
+func TestDescribeOFEDPlansOfaKernelCompatSymlink(t *testing.T) {
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "uname"), []byte("#!/bin/sh\nprintf '5.10.0-test.ky11.x86_64\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write uname stub: %v", err)
+	}
+	t.Setenv("PATH", binDir)
+	app := &App{
+		Bundle: spec.Bundle{
+			Platform:  spec.PlatformConfig{OSFamily: "kylin", PackageManager: "yum"},
+			XRE:       spec.XREConfig{CardModel: "P900"},
+			Artifacts: spec.Artifacts{WorkDir: "/opt/kunlun", OFEDArchive: "/mnt/usb/ofed.tgz"},
+		},
+		Machine: spec.MachineConfig{HostID: "node01"},
+		Stages:  map[string]bool{"ofed": true},
+		Output:  ioDiscard{},
+	}
+	got, err := app.Describe()
+	if err != nil {
+		t.Fatalf("describe: %v", err)
+	}
+	if !strings.Contains(got, "ensure /usr/src/ofa_kernel/5.10.0-test.ky11.x86_64 -> x86_64/5.10.0-test.ky11.x86_64 compat symlink for XRE kunlun-peermem") {
+		t.Fatalf("expected ofa_kernel compat symlink in OFED plan, got:\n%s", got)
+	}
+}

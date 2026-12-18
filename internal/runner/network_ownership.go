@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"envinit/internal/spec"
 )
 
 type networkManifest struct {
@@ -125,7 +127,10 @@ func (a *App) reconcileNetworkFiles() error {
 		}
 		h := sha256.Sum256(data)
 		if hex.EncodeToString(h[:]) != digest && (a.networkTransaction == nil || hex.EncodeToString(h[:]) != a.networkTransaction.Writes[p]) {
-			return fmt.Errorf("stale network file %s has external edits; review before network reload", p)
+			if a.Bundle.Defaults.EffectiveNetworkOwnership() == spec.NetworkOwnershipEnforce {
+				return fmt.Errorf("stale network file %s has external edits; review before network reload", p)
+			}
+			a.logf("warning: stale network file %s has external edits; the current content is backed up before envinit retires it", p)
 		}
 		if a.networkTransaction != nil {
 			a.networkTransaction.Retired[p] = true

@@ -221,6 +221,17 @@ func TestOwnedRouteMatchingAllowsKernelMetadataButNotDifferentRoute(t *testing.T
 	}
 }
 
+func TestTokenSubsequenceMatchesGatewayWithoutDevToken(t *testing.T) {
+	// iproute2 omits the "dev <iface>" token when the route filter already
+	// selects the device, so only the gateway may be required.
+	if !containsTokenSubsequenceLine("default via 22.11.2.253 proto static metric 300 linkdown", "default via 22.11.2.253") {
+		t.Fatal("filtered default route without dev token was not matched")
+	}
+	if containsTokenSubsequenceLine("default via 10.0.0.1 proto static", "default via 22.11.2.253") {
+		t.Fatal("different gateway was matched")
+	}
+}
+
 func TestKernelBootConfigRebuildIsRecorded(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "etc/default"), 0o755); err != nil {

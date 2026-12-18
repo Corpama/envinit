@@ -78,7 +78,6 @@ type App struct {
 	ResumeApply             bool
 	ResetApplyProgress      bool
 	RerunRecorded           bool
-	AbandonNetworkChange    bool
 	ConfirmAll              bool
 	Version                 string
 	interruptCtx            context.Context
@@ -197,11 +196,6 @@ func (a *App) Apply() error {
 			a.logf("warning: RDMA probe recovery did not finish: %v", err)
 			a.logf("stages that need the probed NIC (network, udev) are refused until it is fixed; after fixing the interface, delete %s and rerun", a.targetPath(probeRecoveryFile))
 		}
-		if a.AbandonNetworkChange {
-			if err := a.abandonNetworkChange(); err != nil {
-				return err
-			}
-		}
 		if err := a.recoverInterruptedNetworkChange(); err != nil {
 			return err
 		}
@@ -299,7 +293,10 @@ func (a *App) runStage(stage string) error {
 	case "software":
 		return a.runAPTStage()
 	case "ofed":
-		return a.runVendorStage("ofed", a.Bundle.Artifacts.OFEDArchive, a.runOFEDStage)
+		if err := a.runVendorStage("ofed", a.Bundle.Artifacts.OFEDArchive, a.runOFEDStage); err != nil {
+			return err
+		}
+		return a.ensureOfaKernelCompatSymlink()
 	case "xre":
 		return a.runVendorStage("xre", a.Bundle.Artifacts.XREInstaller, a.runXREStage)
 	case "xdr":

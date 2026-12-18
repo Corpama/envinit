@@ -453,7 +453,6 @@ sudo ./env_init apply \
 | `--stages <list>` | `all` | 执行全部或指定 stage；分隔符统一为逗号、分号、竖线或空白，留空报错；`udev` 是单独修复持久化网卡命名规则的 stage |
 | `--restart` | `false` | 仅可和 `--stages all` 使用；清空全流程 checkpoint **和** `/var/lib/envinit/operations/` 下的操作记录，然后从 `hostname` 重新检查 |
 | `--rerun-recorded` | `false` | 忽略此前已成功的操作记录（厂商安装、固件、自定义命令、电源动作），重新执行这些操作 |
-| `--abandon-network-change` | `false` | 放弃一次未完成的网络改动：恢复被挂起的文件并清除标记，使新的配置可以继续应用 |
 | `--confirm-all` | `false` | 对所有确认提示（当前只有电源动作）自动回答 yes，用于无人值守；没有它且没有可用终端时会以退出码 `4` 报错 |
 
 #### 5.1.2 失败断点续跑
@@ -881,9 +880,55 @@ apply 过程中在系统目录旁创建的临时文件（`.envinit-atomic-*`、`
 | `defaults.network_rollback_seconds` | `300` | `30`–`3600` | 自动回滚的延迟秒数；超出范围在配置校验阶段就拒绝 |
 | `defaults.network_worker_timeout_seconds` | `1800` | `60`–`7200` | 前台等待网络改动子任务的最长秒数 |
 
-如果一次网络改动没走完、机器仍可达但记录仍在，再次 apply 会被“未完成的网络改动”拦住：确认旧配置可以放弃时加 `--abandon-network-change` 放弃本次改动（恢复被挂起的文件、清除标记），再重新应用。
+如果一次网络改动没走完、机器仍可达但记录仍在，再次 apply 会被“未完成的网络改动”拦住。确认旧配置可以放弃时，用 `sudo ./env_init reset-state network-transaction` 放弃本次改动（恢复被挂起的文件、清除标记），再重新应用。该命令没有任何确认提示，先用 `--dry-run` 看清范围。
 
 现场必须按 [附录 A](#附录-a网络自动回滚实机回归清单) 完成实机回归后再交付。
+
+### 5.11 reset-state：手动清除状态闸门
+
+`env_init reset-state <target>[,<target>...]` 手动清除指定的状态闸门。命令先打印每个 target 将要做什么，然后直接执行；**没有任何确认提示**（没有 y/N、没有名字重输、没有 `--yes`），打印完即生效。唯一的“先看再做”手段是 `--dry-run`。
+
+```bash
+sudo ./env_init reset-state network-transaction --dry-run   # 只读，不创建/修改/删除任何字节
+sudo ./env_init reset-state network-transaction             # 执行
+sudo ./env_init reset-state progress,operations             # 逗号/分号/竖线/空白都可分隔
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `<target>[,<target>...]` | 必需 | 至少一个 target；未知 target 直接报错 |
+| `--dry-run` | `false` | 纯只读路径：打印计划后返回，不创建、修改、删除任何文件，也不获取 `apply.lock`；非 root 可用 |
+| `--no-restore` | `false` | 只影响 `network-transaction`：不写回 `tx.RestoreFiles` |
+| `--bundle <path>` | 空 | 可选；只增加只读提示（哪些记录会和当前配置不一致），不影响清除范围 |
+| `--inventory` / `--host` / `--sheet` | 空 | 可选；仅为与 plan/apply 对称而接受，不影响清除范围 |
+
+执行模式需要 root，并且先非阻塞获取 `/var/lib/envinit/apply.lock`；拿不到锁时打印持锁者信息并以退出码 `4` 拒绝。
+
+| target | 清除内容 |
+| --- | --- |
+| `progress` | `/var/lib/envinit/apply-progress.json`（全流程 checkpoint） |
+| `operations` | `/var/lib/envinit/operations/` 下的 `*.json` 操作记录（非 JSON 文件不动） |
+| `probe` | `/var/lib/envinit/rdma-probe.json` |
+| `network-transaction` | 先写回 `tx.RestoreFiles`，再删除 `/run/envinit-network-changing`、`/var/lib/envinit/network-restore-todo.json`、`/var/lib/envinit/network-transaction.json` |
+| `network-ownership` | `/var/lib/envinit/network-files.json` |
+| `network-deferred` | `/var/lib/envinit/network-deferred.json` |
+| `bindings` | `/var/lib/envinit/nic-bindings.json` |
+| `kernel-boot` | `/var/lib/envinit/kernel-boot-config.json` |
+| `sysctl-transaction` | `/var/lib/envinit/sysctl-transaction.json` |
+| `sysctl-ownership` | `/var/lib/envinit/sysctl-ownership.json` |
+| `post-boot` | `/var/lib/envinit/post-boot-physical.sha256` |
+| `mst` | `/var/lib/envinit/mst-devices.json` |
+| `selected-interfaces` | `/var/lib/envinit/selected_interfaces`（`/etc/rdma/rdma_conf/selected_interfaces` 兼容符号链接会因此悬空） |
+| `rollback-timer` | 停止 `envinit-network-rollback.timer`（快照本身不动） |
+| `rollback-snapshot` | 整个 `/var/lib/envinit/network-rollback/` 目录 |
+| `network-worker` | `network-worker.json`、`network-worker-result.json`、`network-worker.log`；unit 仍在运行时本 target 失败，其余 target 照常执行 |
+| `tmp-journal` | 只删 `/var/lib/envinit/tmp-journal` 日志本身；它记录的临时产物不由本 target 清扫 |
+
+`network-transaction` 的写回范围只有“被挂起的 route replay 脚本”，来源是 `tx.RestoreFiles`：`/etc/NetworkManager/dispatcher.d/90-kunlun-rdma-routes`、`/etc/networkd-dispatcher/routable.d/config_rt_*.sh`、`/usr/local/sbin/kunlun-config_rt_*.sh`。写回**不恢复**持久化网络配置（netplan / ifcfg / route / rule）、**不写回** udev 规则、**不动** live 寻址与拓扑/bond、**不碰** sysctl、**不解除**回滚定时器。写回失败时命令不会删除 `network-transaction.json`，并以退出码 `4` 报错。
+
+`/var/lib/envinit/apply.lock` 与 `/run/lock/envinit-routes.lock` 都**不是** target。
+
+退出码：`0` 全部成功或本来就 absent；`2` 配置错误（未知/缺失 target、参数解析失败、非 root 执行）；`4` 任一 target 失败。
 
 ## 6. planning.csv 结构
 
@@ -2360,7 +2405,7 @@ systemctl start envinit-network-rollback.service   # 立即恢复
 systemctl stop envinit-network-rollback.timer      # 取消自动恢复
 ```
 
-- 旧的网络改动记录还在、但确认可以放弃时：`sudo ./env_init apply ... --abandon-network-change`。
+- 旧的网络改动记录还在、但确认可以放弃时：`sudo ./env_init reset-state network-transaction`（先加 `--dry-run` 看清范围）。
 - 只想避免动网络：保持 `defaults.apply_network_immediately: false`（默认值），网络改动延迟到后续 apply 或重启后生效。
 
 ### 9.14 找不到 check 报告

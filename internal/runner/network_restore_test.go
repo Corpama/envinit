@@ -60,25 +60,6 @@ func TestStartupRecoveryRestoresAndReportsPendingWork(t *testing.T) {
 	}
 }
 
-func TestAbandonNetworkChangeClearsUnfinishedTransaction(t *testing.T) {
-	a := restoreApp(t)
-	if err := a.writeNetworkState(networkTransactionFile, networkTransaction{Version: 1, Phase: "retired"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := atomicWriteFile(a.targetPath(networkChangingSentinel), []byte("network apply\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.abandonNetworkChange(); err != nil {
-		t.Fatal(err)
-	}
-	if a.pathExists(networkTransactionFile) {
-		t.Fatal("unfinished transaction survived --abandon-network-change")
-	}
-	if a.pathExists(networkChangingSentinel) {
-		t.Fatal("marker survived --abandon-network-change")
-	}
-}
-
 func TestDeferredNetworkRecordIsAdoptedByTheNextTransaction(t *testing.T) {
 	a := restoreApp(t)
 	path := filepath.Join(netplanDir, "10-kunlun-xgbe1.yaml")

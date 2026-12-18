@@ -192,6 +192,65 @@ func isOFEDRPM(path string) bool {
 	return strings.EqualFold(filepath.Ext(strings.TrimSpace(path)), ".rpm")
 }
 
+// ensureOfaKernelCompatSymlink exposes the DOCA/OFED kernel build tree under
+// the flat path the XRE kunlun-peermem.Kbuild probes. DOCA 3.6 / OFED 26.10
+// install it as /usr/src/ofa_kernel/x86_64/<uname -r>, while the Kbuild only
+// looks at /usr/src/ofa_kernel/<uname -r> and /usr/src/ofa_kernel/default.
+// This runs after runVendorStage, so a stage skipped by an unchanged input
+// fingerprint still gets the symlink.
+func (a *App) ensureOfaKernelCompatSymlink() error {
+	if !a.Bundle.IsP900() {
+		a.logf("skip ofa_kernel compat symlink: bundle does not target P900")
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(a.Bundle.Platform.OSFamily), "kylin") {
+		a.logf("skip ofa_kernel compat symlink: platform os_family is %q, not kylin", a.Bundle.Platform.OSFamily)
+		return nil
+	}
+	kernel, err := a.unameR()
+	if err != nil {
+		return err
+	}
+	source := a.targetPath("/usr/src/ofa_kernel/x86_64/" + kernel)
+	if _, err := os.Stat(a.targetPath("/usr/src/ofa_kernel/x86_64/" + kernel + "/Module.symvers")); err != nil {
+		a.logf("skip ofa_kernel compat symlink: %s/Module.symvers is unavailable (%v)", source, err)
+		return nil
+	}
+	link := a.targetPath("/usr/src/ofa_kernel/" + kernel)
+	want := "x86_64/" + kernel
+	info, err := os.Lstat(link)
+	switch {
+	case err == nil:
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, readErr := os.Readlink(link); readErr == nil {
+				if target == want || target == source {
+					a.logf("ofa_kernel compat symlink already present: %s -> %s", link, target)
+					return nil
+				}
+				if resolved, evalErr := filepath.EvalSymlinks(link); evalErr == nil {
+					if resolvedSource, srcErr := filepath.EvalSymlinks(source); srcErr == nil && resolved == resolvedSource {
+						a.logf("ofa_kernel compat symlink already present: %s -> %s", link, target)
+						return nil
+					}
+				}
+			}
+		}
+		a.logf("warning: %s already exists and was not created by envinit; leaving it untouched", link)
+		return nil
+	case !os.IsNotExist(err):
+		return fmt.Errorf("inspect %s: %w", link, err)
+	}
+	if a.DryRun {
+		a.logf("would create ofa_kernel compat symlink %s -> %s", link, want)
+		return nil
+	}
+	if err := os.Symlink(want, link); err != nil {
+		return fmt.Errorf("create ofa_kernel compat symlink %s -> %s: %w", link, want, err)
+	}
+	a.logf("created ofa_kernel compat symlink %s -> %s", link, want)
+	return nil
+}
+
 func (a *App) installDOCAHostRPM(path string) error {
 	if !a.usesYum() {
 		return errors.New("DOCA host RPM requires a yum/dnf platform")

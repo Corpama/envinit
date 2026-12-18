@@ -179,8 +179,9 @@ func (a *App) describeStage(stage string) ([]string, error) {
 		}
 		return lines, nil
 	case "ofed":
+		compat := a.ofaKernelCompatPlanLines()
 		if strings.TrimSpace(a.Bundle.Artifacts.OFEDArchive) == "" {
-			return []string{"skip: ofed_archive not configured"}, nil
+			return append([]string{"skip: ofed_archive not configured"}, compat...), nil
 		}
 		rpm := isOFEDRPM(a.Bundle.Artifacts.OFEDArchive)
 		if rpm && !a.usesYum() {
@@ -199,17 +200,18 @@ func (a *App) describeStage(stage string) ([]string, error) {
 			}
 		}
 		if rpm {
-			return append(lines,
+			lines = append(lines,
 				"verify the OFED RPM package name is doca-host",
 				"run rpm -Uvh --replacepkgs -- "+a.resolvePath(a.Bundle.Artifacts.OFEDArchive),
 				"run yum -y --enablerepo=doca repository-packages doca install doca-ofed",
-			), nil
+			)
+			return append(lines, compat...), nil
 		}
 		lines = append(lines,
 			fmt.Sprintf("extract %s into %s", a.resolvePath(a.Bundle.Artifacts.OFEDArchive), a.resolvePath(filepath.Join(a.Bundle.Artifacts.WorkDir, "ofed-<timestamp>"))),
 			fmt.Sprintf("run ./mlnxofedinstall --without-fw-update --add-kernel-support -k %s --skip-distro-check --force", kernel),
 		)
-		return lines, nil
+		return append(lines, compat...), nil
 	case "xre":
 		if strings.TrimSpace(a.Bundle.Artifacts.XREInstaller) == "" {
 			return []string{"skip: xre_installer not configured"}, nil
@@ -359,6 +361,20 @@ func (a *App) describeStage(stage string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("unknown stage %q", stage)
 	}
+}
+
+// ofaKernelCompatPlanLines describes the compat symlink the ofed stage ensures
+// once the installer finishes. It only reads the bundle; it never touches the
+// filesystem.
+func (a *App) ofaKernelCompatPlanLines() []string {
+	if !a.Bundle.IsP900() || !strings.EqualFold(strings.TrimSpace(a.Bundle.Platform.OSFamily), "kylin") {
+		return nil
+	}
+	kernel := "<uname -r>"
+	if value, err := a.unameR(); err == nil && strings.TrimSpace(value) != "" {
+		kernel = value
+	}
+	return []string{fmt.Sprintf("ensure /usr/src/ofa_kernel/%s -> x86_64/%s compat symlink for XRE kunlun-peermem", kernel, kernel)}
 }
 
 func (a *App) describeNetworkManagerStage() []string {

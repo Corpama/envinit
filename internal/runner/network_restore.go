@@ -113,24 +113,6 @@ func (a *App) recoverInterruptedNetworkChange() error {
 	return nil
 }
 
-// abandonNetworkChange discards an unfinished network transaction so a new
-// target configuration can be applied.
-func (a *App) abandonNetworkChange() error {
-	if a.DryRun {
-		a.logf("dry-run: would abandon the unfinished network change")
-		return nil
-	}
-	if err := a.restoreSuspendedNetworkFiles(); err != nil {
-		return err
-	}
-	if err := os.Remove(a.targetPath(networkTransactionFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("remove unfinished network transaction: %w", err)
-	}
-	a.networkTransaction = nil
-	a.logf("abandoned the unfinished network change; a new configuration can now be applied")
-	return nil
-}
-
 func (a *App) writeDeferredNetworkRecord(tx *networkTransaction) error {
 	record := deferredNetworkRecord{
 		Version:     1,

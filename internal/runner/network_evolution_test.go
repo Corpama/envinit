@@ -20,6 +20,9 @@ func evolutionApp(t *testing.T) *App {
 
 func TestNetworkTransactionPreservesSuccessfulManifestUntilVerification(t *testing.T) {
 	a := evolutionApp(t)
+	// This case asserts the blocking behaviour of an externally edited owned
+	// file, which defaults.network_ownership=warn now downgrades to a warning.
+	a.Bundle.Defaults.NetworkOwnership = spec.NetworkOwnershipEnforce
 	path := filepath.Join(netplanDir, "00-kunlun-bond.yaml")
 	old := networkManifest{Version: 2, Files: map[string]string{path: contentDigest([]byte("old"))}, Roles: map[string]string{path: "mgmt"}}
 	if err := a.writeNetworkState(networkManifestFile, old); err != nil {
@@ -572,5 +575,420 @@ exit 1
 	}
 	if a.pathExists(sysctlTransactionFile) {
 		t.Fatal("verified sysctl transaction not committed")
+	}
+}
+
+func TestVerifyNetworkConvergenceModes(t *testing.T) {
+	// The owned link is absent from the fake sysfs root, so verification cannot
+	// converge and the enforce path must still fail.
+	topology := networkTopology{Links: []ownedNetworkLink{{Name: "rdma1", Role: "rdma", MAC: "aa:bb:cc:dd:ee:01"}}}
+	retired := networkManifest{Topology: networkTopology{Links: []ownedNetworkLink{{Name: "rdma0", Role: "rdma", MAC: "aa:bb:cc:dd:ee:02"}}}}
+	for _, tc := range []struct {
+		mode    string
+		wantErr bool
+		wantLog string
+	}{
+		{mode: "", wantErr: true},
+		{mode: spec.NetworkVerificationEnforce, wantErr: true},
+		{mode: spec.NetworkVerificationWarn, wantLog: "warning:"},
+		{mode: spec.NetworkVerificationOff, wantLog: "skip network convergence verification"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			a := evolutionApp(t)
+			var out strings.Builder
+			a.Output = &out
+			a.Bundle.Defaults.NetworkVerification = tc.mode
+			a.networkTransaction = &networkTransaction{Old: retired}
+			err := a.verifyNetworkConvergence(topology)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("mode %q swallowed convergence failure", tc.mode)
+				}
+			} else if err != nil {
+				t.Fatalf("mode %q returned %v, want nil", tc.mode, err)
+			}
+			if tc.wantLog != "" && !strings.Contains(out.String(), tc.wantLog) {
+				t.Fatalf("mode %q log %q missing %q", tc.mode, out.String(), tc.wantLog)
+			}
+		})
+	}
+}
+
+func TestVerifyNetworkTopologyAcceptsFilteredRouteWithoutDevToken(t *testing.T) {
+	a := evolutionApp(t)
+	mustWriteNetDevice(t, a.Root, "rdma1", "aa:bb:cc:dd:ee:01", "0000:01:00.0", "mlx5_core", 0, "p0")
+	bin := t.TempDir()
+	// iproute2 does not repeat "dev rdma1" because the route filter already
+	// selects the device.
+	script := "#!/bin/sh\necho 'default via 22.11.2.253 proto static metric 300 linkdown'\n"
+	if err := os.WriteFile(filepath.Join(bin, "ip"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	topology := networkTopology{Links: []ownedNetworkLink{{Name: "rdma1", Role: "rdma", MAC: "aa:bb:cc:dd:ee:01", Gateway: "22.11.2.253"}}}
+	if err := a.verifyNetworkTopology(topology); err != nil {
+		t.Fatalf("filtered route without dev token was rejected: %v", err)
+	}
+	topology.Links[0].Gateway = "10.0.0.1"
+	if err := a.verifyNetworkTopology(topology); err == nil || !strings.Contains(err.Error(), "missing default gateway") {
+		t.Fatalf("different gateway was accepted: %v", err)
+	}
+}
+
+func TestRemoveManagementDefaultDeletesFilteredRouteWithoutDevToken(t *testing.T) {
+	a := evolutionApp(t)
+	bin := t.TempDir()
+	log := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("EV_LOG", log)
+	// iproute2 does not repeat "dev bond0" because the route filter already
+	// selects the device.
+	script := `#!/bin/sh
+echo "$*" >> "$EV_LOG"
+case "$1 $2 $3" in
+"-4 route show") echo 'default via 22.11.2.253 proto static metric 300 linkdown' ;;
+"-4 route del") : ;;
+*) exit 9 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "ip"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	if err := a.removeManagementDefault("bond0", "22.11.2.253"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(log)
+	if !strings.Contains(string(data), "-4 route del default via 22.11.2.253 dev bond0 metric 300") {
+		t.Fatalf("did not delete filtered default route: %s", data)
+	}
+
+	other := filepath.Join(t.TempDir(), "other-calls")
+	t.Setenv("EV_LOG", other)
+	if err := a.removeManagementDefault("bond0", "10.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(other)
+	if strings.Contains(string(data), "route del") {
+		t.Fatalf("deleted a route for a different gateway: %s", data)
+	}
+}
+
+func TestRemoveManagementDefaultDeletesUnderActiveTransaction(t *testing.T) {
+	// Production path: removeManagementDefault runs inside a live transaction,
+	// so runNetworkCommand observes first and only issues the delete when the
+	// route is still present.
+	a := evolutionApp(t)
+	a.networkTransaction = &networkTransaction{Version: 1, Writes: map[string]string{}, Retired: map[string]bool{}}
+	bin := t.TempDir()
+	log := filepath.Join(t.TempDir(), "calls")
+	state := filepath.Join(t.TempDir(), "deleted")
+	t.Setenv("EV_LOG", log)
+	t.Setenv("EV_STATE", state)
+	script := `#!/bin/sh
+echo "$*" >> "$EV_LOG"
+case "$1 $2 $3" in
+"-4 route show") if [ ! -f "$EV_STATE" ]; then echo 'default via 22.11.2.253 proto static metric 300 linkdown'; fi ;;
+"-4 route del") : > "$EV_STATE" ;;
+*) exit 9 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "ip"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	if err := a.removeManagementDefault("bond0", "22.11.2.253"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(log)
+	if !strings.Contains(string(data), "-4 route del default via 22.11.2.253 dev bond0 metric 300") {
+		t.Fatalf("did not delete filtered default route under a transaction: %s", data)
+	}
+	if len(a.networkTransaction.Actions) != 1 || a.networkTransaction.Actions[0].Kind != "default-route-delete" || a.networkTransaction.Actions[0].Status != "done" {
+		t.Fatalf("unexpected action record: %+v", a.networkTransaction.Actions)
+	}
+
+	b := evolutionApp(t)
+	b.networkTransaction = &networkTransaction{Version: 1, Writes: map[string]string{}, Retired: map[string]bool{}}
+	other := filepath.Join(t.TempDir(), "other-calls")
+	t.Setenv("EV_LOG", other)
+	if err := b.removeManagementDefault("bond0", "10.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(other)
+	if strings.Contains(string(data), "route del") {
+		t.Fatalf("deleted a route for a different gateway: %s", data)
+	}
+	if len(b.networkTransaction.Actions) != 0 {
+		t.Fatalf("recorded an action for a different gateway: %+v", b.networkTransaction.Actions)
+	}
+}
+
+func ownershipApp(t *testing.T, mode string) (*App, *strings.Builder) {
+	t.Helper()
+	a := evolutionApp(t)
+	var out strings.Builder
+	a.Output = &out
+	a.Bundle.Defaults.NetworkOwnership = mode
+	return a, &out
+}
+
+func newOwnershipTransaction() *networkTransaction {
+	return &networkTransaction{Version: 1, Writes: map[string]string{}, Retired: map[string]bool{}}
+}
+
+func networkBackupMatches(t *testing.T, a *App, systemPath string) []string {
+	t.Helper()
+	rel := strings.TrimPrefix(systemPath, "/")
+	matches, err := filepath.Glob(filepath.Join(a.Root, "var/lib/envinit/backups/*", rel))
+	if err != nil {
+		t.Fatalf("glob backups: %v", err)
+	}
+	return matches
+}
+
+func TestUnownedNetworkTargetIsAdoptedBackedUpAndReplacedByDefault(t *testing.T) {
+	a, out := ownershipApp(t, "")
+	tx := newOwnershipTransaction()
+	a.networkTransaction = tx
+	path := filepath.Join(netplanDir, "00-kunlun-bond.yaml")
+	if err := atomicWriteFile(a.targetPath(path), []byte("foreign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeManagedFile(path, "rendered\n", 0o600); err != nil {
+		t.Fatalf("warn mode must adopt an unowned target: %v", err)
+	}
+	data, err := os.ReadFile(a.targetPath(path))
+	if err != nil || string(data) != "rendered\n" {
+		t.Fatalf("target was not replaced: %q %v", data, err)
+	}
+	if tx.Adopted[path] != contentDigest([]byte("foreign\n")) {
+		t.Fatalf("adopted digest missing: %#v", tx.Adopted)
+	}
+	if tx.Old.Files[path] != "" {
+		t.Fatalf("adopted file must not be seeded into Old.Files: %#v", tx.Old.Files)
+	}
+	if tx.Writes[path] != contentDigest([]byte("rendered\n")) {
+		t.Fatalf("write was not journaled: %#v", tx.Writes)
+	}
+	if !strings.Contains(out.String(), "warning: adopting unowned network file "+path) {
+		t.Fatalf("missing adoption warning:\n%s", out.String())
+	}
+	matches := networkBackupMatches(t, a, path)
+	if len(matches) != 1 {
+		t.Fatalf("expected exactly one backup, got %v", matches)
+	}
+	backup, err := os.ReadFile(matches[0])
+	if err != nil || string(backup) != "foreign\n" {
+		t.Fatalf("backup content = %q (%v)", backup, err)
+	}
+	saved, err := os.ReadFile(a.targetPath(networkTransactionFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted networkTransaction
+	if err := json.Unmarshal(saved, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Adopted[path] != contentDigest([]byte("foreign\n")) {
+		t.Fatalf("adopted digest was not persisted: %s", saved)
+	}
+}
+
+func TestUnownedNetworkTargetStillBlocksWhenOwnershipEnforced(t *testing.T) {
+	a, _ := ownershipApp(t, spec.NetworkOwnershipEnforce)
+	a.networkTransaction = newOwnershipTransaction()
+	path := filepath.Join(netplanDir, "00-kunlun-bond.yaml")
+	if err := atomicWriteFile(a.targetPath(path), []byte("foreign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := a.writeManagedFile(path, "rendered\n", 0o600)
+	if err == nil || !strings.Contains(err.Error(), "network target "+path+" exists without ownership; review before replacement") {
+		t.Fatalf("enforce mode must keep the original error, got %v", err)
+	}
+	data, _ := os.ReadFile(a.targetPath(path))
+	if string(data) != "foreign\n" {
+		t.Fatalf("enforce mode replaced the file: %q", data)
+	}
+	if len(a.networkTransaction.Adopted) != 0 {
+		t.Fatalf("enforce mode recorded an adoption: %#v", a.networkTransaction.Adopted)
+	}
+}
+
+func TestIdenticalUnownedContentIsAdoptedSilently(t *testing.T) {
+	a, out := ownershipApp(t, "")
+	tx := newOwnershipTransaction()
+	a.networkTransaction = tx
+	path := filepath.Join(netplanDir, "00-kunlun-bond.yaml")
+	if err := atomicWriteFile(a.targetPath(path), []byte("rendered\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeManagedFile(path, "rendered\n", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "warning:") {
+		t.Fatalf("identical content must be adopted silently:\n%s", out.String())
+	}
+	if len(tx.Adopted) != 0 {
+		t.Fatalf("identical content must not be recorded as adopted: %#v", tx.Adopted)
+	}
+	if matches := networkBackupMatches(t, a, path); len(matches) != 0 {
+		t.Fatalf("identical content must not be backed up: %v", matches)
+	}
+}
+
+func TestPreflightAdoptsUnownedTargetInWarnMode(t *testing.T) {
+	a, out := ownershipApp(t, "")
+	a.DryRun = true
+	a.Machine = spec.MachineConfig{MgmtIP: "10.1.0.2", MgmtPrefix: 24, MgmtBondName: "bond0", MgmtIfaces: []string{"mgmt0"}}
+	tx := newOwnershipTransaction()
+	a.networkTransaction = tx
+	path := filepath.Join(netplanDir, "00-kunlun-bond.yaml")
+	if err := atomicWriteFile(a.targetPath(path), []byte("foreign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.preflightNetworkFiles(nil); err != nil {
+		t.Fatalf("warn mode must not block preflight: %v", err)
+	}
+	if tx.Adopted[path] != contentDigest([]byte("foreign\n")) {
+		t.Fatalf("preflight did not record the adoption: %#v", tx.Adopted)
+	}
+	if tx.PlannedFiles[path] == "" {
+		t.Fatalf("preflight dropped the planned file: %#v", tx.PlannedFiles)
+	}
+	if !strings.Contains(out.String(), "warning: adopting unowned network file "+path) {
+		t.Fatalf("missing adoption warning:\n%s", out.String())
+	}
+}
+
+func TestPreflightStillBlocksUnownedTargetWhenOwnershipEnforced(t *testing.T) {
+	a, _ := ownershipApp(t, spec.NetworkOwnershipEnforce)
+	a.DryRun = true
+	a.Machine = spec.MachineConfig{MgmtIP: "10.1.0.2", MgmtPrefix: 24, MgmtBondName: "bond0", MgmtIfaces: []string{"mgmt0"}}
+	a.networkTransaction = newOwnershipTransaction()
+	path := filepath.Join(netplanDir, "00-kunlun-bond.yaml")
+	if err := atomicWriteFile(a.targetPath(path), []byte("foreign\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := a.preflightNetworkFiles(nil)
+	if err == nil || !strings.Contains(err.Error(), "network target "+path+" exists without ownership; review before replacement") {
+		t.Fatalf("enforce mode must keep the original preflight error, got %v", err)
+	}
+}
+
+func TestExternallyEditedOwnedFileWarnsByDefault(t *testing.T) {
+	a, out := ownershipApp(t, "")
+	path := filepath.Join(netplanDir, "00-kunlun-bond.yaml")
+	old := networkManifest{Version: 2, Files: map[string]string{path: contentDigest([]byte("old"))}, Roles: map[string]string{path: "mgmt"}}
+	if err := a.writeNetworkState(networkManifestFile, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWriteFile(a.targetPath(path), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.beginNetworkTransaction(); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWriteFile(a.targetPath(path), []byte("external"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := *a
+	b.networkTransaction = nil
+	out.Reset()
+	if err := b.beginNetworkTransaction(); err != nil {
+		t.Fatalf("warn mode must not block a resumed transaction: %v", err)
+	}
+	if !strings.Contains(out.String(), "warning: network file "+path+" has external edits") {
+		t.Fatalf("missing external-edit warning:\n%s", out.String())
+	}
+}
+
+func TestStaleNetworkFileExternalEditsWarnAndRetireByDefault(t *testing.T) {
+	a, out := ownershipApp(t, "")
+	path := filepath.Join(netplanDir, "10-kunlun-xgbe1.yaml")
+	if err := atomicWriteFile(a.targetPath(path), []byte("external"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.networkTransaction = &networkTransaction{
+		Version: 1,
+		Writes:  map[string]string{},
+		Retired: map[string]bool{},
+		Old: networkManifest{
+			Version: 1,
+			Files:   map[string]string{path: contentDigest([]byte("old"))},
+			Roles:   map[string]string{path: "rdma"},
+		},
+	}
+	if err := a.reconcileNetworkFiles(); err != nil {
+		t.Fatalf("warn mode must not block retirement: %v", err)
+	}
+	if !strings.Contains(out.String(), "warning: stale network file "+path+" has external edits") {
+		t.Fatalf("missing stale-file warning:\n%s", out.String())
+	}
+	if _, err := os.Stat(a.targetPath(path)); !os.IsNotExist(err) {
+		t.Fatalf("stale file was not retired: %v", err)
+	}
+	if matches := networkBackupMatches(t, a, path); len(matches) != 1 {
+		t.Fatalf("expected exactly one retirement backup, got %v", matches)
+	}
+}
+
+func TestStaleNetworkFileExternalEditsStillBlockWhenOwnershipEnforced(t *testing.T) {
+	a, _ := ownershipApp(t, spec.NetworkOwnershipEnforce)
+	path := filepath.Join(netplanDir, "10-kunlun-xgbe1.yaml")
+	if err := atomicWriteFile(a.targetPath(path), []byte("external"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.networkTransaction = &networkTransaction{
+		Version: 1,
+		Writes:  map[string]string{},
+		Retired: map[string]bool{},
+		Old: networkManifest{
+			Version: 1,
+			Files:   map[string]string{path: contentDigest([]byte("old"))},
+			Roles:   map[string]string{path: "rdma"},
+		},
+	}
+	err := a.reconcileNetworkFiles()
+	if err == nil || !strings.Contains(err.Error(), "stale network file "+path+" has external edits; review before network reload") {
+		t.Fatalf("enforce mode must keep the original error, got %v", err)
+	}
+}
+
+func TestOwnershipWarningsDoNotUnblockUntrustedManifests(t *testing.T) {
+	a, _ := ownershipApp(t, "")
+	old := networkManifest{Version: 2, Files: map[string]string{"/etc/passwd": contentDigest([]byte("x"))}, Roles: map[string]string{"/etc/passwd": "mgmt"}}
+	if err := a.writeNetworkState(networkManifestFile, old); err != nil {
+		t.Fatal(err)
+	}
+	err := a.beginNetworkTransaction()
+	if err == nil || !strings.Contains(err.Error(), "invalid network ownership path /etc/passwd") {
+		t.Fatalf("untrusted ownership path must still block in warn mode, got %v", err)
+	}
+
+	b, _ := ownershipApp(t, "")
+	path := filepath.Join(netplanDir, "10-kunlun-xgbe1.yaml")
+	if err := atomicWriteFile(b.targetPath(path), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.networkTransaction = &networkTransaction{
+		Version: 1,
+		Writes:  map[string]string{},
+		Retired: map[string]bool{},
+		Old:     networkManifest{Version: 1, Files: map[string]string{path: contentDigest([]byte("x"))}, Roles: map[string]string{}},
+	}
+	err = b.reconcileNetworkFiles()
+	if err == nil || !strings.Contains(err.Error(), "missing ownership role for "+path) {
+		t.Fatalf("missing ownership role must still block in warn mode, got %v", err)
+	}
+}
+
+func TestNetworkTransactionWithoutAdoptedFieldDeserializes(t *testing.T) {
+	var tx networkTransaction
+	raw := `{"version":1,"fingerprint":"f","phase":"prepared","old":{"version":2,"files":{},"roles":{}},"writes":{},"retired":{}}`
+	if err := json.Unmarshal([]byte(raw), &tx); err != nil {
+		t.Fatalf("legacy transaction must still deserialize: %v", err)
+	}
+	if tx.Adopted != nil {
+		t.Fatalf("legacy transaction must not invent adoptions: %#v", tx.Adopted)
 	}
 }

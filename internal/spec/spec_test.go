@@ -612,6 +612,54 @@ func TestRDMAGatewayProbeDefaultsAndLimits(t *testing.T) {
 	}
 }
 
+func TestNetworkVerificationDefaultsAndModes(t *testing.T) {
+	b := Bundle{}
+	b.ApplyDefaults()
+	if got := b.Defaults.EffectiveNetworkVerification(); got != NetworkVerificationEnforce {
+		t.Fatalf("default network verification = %q, want %q", got, NetworkVerificationEnforce)
+	}
+	if err := b.Validate(); err != nil {
+		t.Fatalf("default bundle should validate: %v", err)
+	}
+	for _, mode := range []string{NetworkVerificationEnforce, NetworkVerificationWarn, NetworkVerificationOff, " WARN ", "Off"} {
+		b.Defaults.NetworkVerification = mode
+		if got := b.Defaults.EffectiveNetworkVerification(); got != strings.ToLower(strings.TrimSpace(mode)) {
+			t.Fatalf("mode %q normalized to %q", mode, got)
+		}
+		if err := b.Validate(); err != nil {
+			t.Fatalf("mode %q should validate: %v", mode, err)
+		}
+	}
+	b.Defaults.NetworkVerification = "silent"
+	if err := b.Validate(); err == nil || !strings.Contains(err.Error(), "defaults.network_verification") {
+		t.Fatalf("expected network_verification validation error, got %v", err)
+	}
+}
+
+func TestNetworkOwnershipDefaultsAndModes(t *testing.T) {
+	b := Bundle{}
+	b.ApplyDefaults()
+	if got := b.Defaults.EffectiveNetworkOwnership(); got != NetworkOwnershipWarn {
+		t.Fatalf("default network ownership = %q, want %q", got, NetworkOwnershipWarn)
+	}
+	if err := b.Validate(); err != nil {
+		t.Fatalf("default bundle should validate: %v", err)
+	}
+	for _, mode := range []string{NetworkOwnershipEnforce, NetworkOwnershipWarn, " ENFORCE ", "Warn"} {
+		b.Defaults.NetworkOwnership = mode
+		if got := b.Defaults.EffectiveNetworkOwnership(); got != strings.ToLower(strings.TrimSpace(mode)) {
+			t.Fatalf("mode %q normalized to %q", mode, got)
+		}
+		if err := b.Validate(); err != nil {
+			t.Fatalf("mode %q should validate: %v", mode, err)
+		}
+	}
+	b.Defaults.NetworkOwnership = "off"
+	if err := b.Validate(); err == nil || !strings.Contains(err.Error(), "defaults.network_ownership") {
+		t.Fatalf("expected network_ownership validation error, got %v", err)
+	}
+}
+
 func TestValidateStageChecks(t *testing.T) {
 	b := Bundle{StageChecks: map[string]string{"OFED": "ofed_info -s"}}
 	b.ApplyDefaults()

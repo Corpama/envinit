@@ -108,12 +108,19 @@ func (a *App) observeNetworkAction(kind, target string, args []string) (string, 
 		if err != nil {
 			return "", false, err
 		}
+		// iproute2 omits the "dev <iface>" token when the route filter already
+		// specifies it; the filter already guarantees the device, so only the
+		// gateway needs matching.
 		var wantedFields []string
 		for i := 0; i < len(args); i++ {
 			if args[i] == "table" && i+1 < len(args) {
 				break
 			}
 			if args[i] == "-4" || args[i] == "route" || args[i] == "del" {
+				continue
+			}
+			if kind == "default-route-delete" && args[i] == "dev" {
+				i++
 				continue
 			}
 			wantedFields = append(wantedFields, args[i])

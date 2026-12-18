@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"envinit/internal/spec"
 )
 
 type networkTopology struct {
@@ -409,7 +411,10 @@ func (a *App) removeManagementDefault(name, gateway string) error {
 	}
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if !containsTokenSubsequenceLine(line, "default via "+gateway+" dev "+name) {
+		// iproute2 omits the "dev <iface>" token when the route filter already
+		// specifies it; the filter already guarantees the device, so only the
+		// gateway needs matching.
+		if !containsTokenSubsequenceLine(line, "default via "+gateway) {
 			continue
 		}
 		args := []string{"-4", "route", "del", "default", "via", gateway, "dev", name}
@@ -458,12 +463,15 @@ func (a *App) verifyNetworkTopology(want networkTopology) error {
 				return fmt.Errorf("network not converged: %s missing address %s", actual, link.Address)
 			}
 		}
+		// iproute2 omits the "dev <iface>" token when the route filter already
+		// specifies it; the filter already guarantees the device, so only the
+		// gateway needs matching.
 		if link.Gateway != "" {
 			out, err := a.captureCmd("", nil, "ip", "-4", "route", "show", "default", "dev", actual)
 			if err != nil {
 				return err
 			}
-			if !containsTokenSubsequenceLine(out, "default via "+link.Gateway+" dev "+actual) {
+			if !containsTokenSubsequenceLine(out, "default via "+link.Gateway) {
 				return fmt.Errorf("network not converged: %s missing default gateway %s", actual, link.Gateway)
 			}
 		}
@@ -505,6 +513,31 @@ func (a *App) verifyNetworkTopology(want networkTopology) error {
 		}
 	}
 	return nil
+}
+
+// verifyNetworkConvergence applies the post-change convergence checks according
+// to defaults.network_verification. The default "enforce" mode is byte-for-byte
+// equivalent to calling verifyNetworkTopology and then
+// verifyRetiredNetworkTopology in sequence.
+func (a *App) verifyNetworkConvergence(want networkTopology) error {
+	switch a.Bundle.Defaults.EffectiveNetworkVerification() {
+	case spec.NetworkVerificationOff:
+		a.logf("skip network convergence verification because defaults.network_verification=off")
+		return nil
+	case spec.NetworkVerificationWarn:
+		if err := a.verifyNetworkTopology(want); err != nil {
+			a.logf("warning: network topology verification: %v", err)
+		}
+		if err := a.verifyRetiredNetworkTopology(want); err != nil {
+			a.logf("warning: retired network topology verification: %v", err)
+		}
+		return nil
+	default:
+		if err := a.verifyNetworkTopology(want); err != nil {
+			return err
+		}
+		return a.verifyRetiredNetworkTopology(want)
+	}
 }
 
 func (a *App) verifyRetiredNetworkTopology(want networkTopology) error {
